@@ -5,7 +5,7 @@
 #include <string.h>
 
 /* Rule B patterns look at most this many tokens behind / ahead of the current one */
-#define RASP_RULE_B_CONTEXT       4
+#define RASP_RULE_B_CONTEXT       6
 /*
  * Bytes Rule A may compare per statement (roughly 0.1 s). Real traffic stays orders of magnitude
  * below; only input crafted to be self-similar gets near it.
@@ -321,6 +321,14 @@ static int cmp_items(const void *pa, const void *pb) {
     return (a->val_len > b->val_len) - (a->val_len < b->val_len);
 }
 
+int rasp_input_sorted_contains(const rasp_input_item_t *items, size_t count, const char *val, size_t val_len) {
+    rasp_input_item_t key;
+    memset(&key, 0, sizeof(key));
+    key.val     = val;
+    key.val_len = val_len;
+    return count > 0 && bsearch(&key, items, count, sizeof(*items), cmp_items) != NULL;
+}
+
 static int is_prefix_of(const rasp_input_item_t *p, const rasp_input_item_t *s) {
     return p->val_len <= s->val_len && memcmp(p->val, s->val, p->val_len) == 0;
 }
@@ -611,16 +619,19 @@ static int is_dangerous_call(const char *sql, const rasp_token_t *tokens, size_t
     if (!named) {
         return 0;
     }
-    if (i > 0) {
-        /* A table that happens to share the name: INSERT INTO sleep (...), CREATE TABLE `sleep` (...) */
-        const rasp_token_t *before = &tokens[i - 1];
+    /*
+     * A table that happens to share the name: INSERT INTO db.sleep (...), CREATE TABLE `sleep` (...).
+     * The keyword decides, not the qualifier: MariaDB runs mariadb_schema.sleep(5).
+     */
+    size_t first = i;
+    while (first >= 2 && tokens[first - 1].type == RASP_TOK_DOT &&
+           (tokens[first - 2].type == RASP_TOK_WORD || tokens[first - 2].type == RASP_TOK_QUOTED_IDENT)) {
+        first -= 2;
+    }
+    if (first > 0) {
+        const rasp_token_t *before = &tokens[first - 1];
         if (word_equals_ci(sql, before, "into") || word_equals_ci(sql, before, "table") ||
             word_equals_ci(sql, before, "exists") || word_equals_ci(sql, before, "references")) {
-            return 0;
-        }
-        /* db.`sleep` (...) is a table or user function; pg_catalog."pg_sleep" (...) is the real one */
-        if (before->type == RASP_TOK_DOT && tokens[i].type == RASP_TOK_QUOTED_IDENT &&
-            !ident_equals_ci(sql, &tokens[i], "pg_sleep")) {
             return 0;
         }
     }

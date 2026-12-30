@@ -317,6 +317,9 @@ int rasp_lexer_next(rasp_lexer_t *lex, rasp_token_t *out_tok) {
     /* Quoted string: '...' or "..." */
     if (c == '\'' || c == '"') {
         int allow_bs = (lex->dialect == RASP_DIALECT_MYSQL || lex->dialect == RASP_DIALECT_AUTO);
+        if (c == '"' && lex->dialect == RASP_DIALECT_AUTO) {
+            lex->pg_ambiguous = 1;
+        }
         /* "..." is a quoted identifier in PostgreSQL / standard SQL: "pg_sleep"(5) is a function call */
         rasp_tok_type_t closed_type = (c == '"' && !allow_bs) ? RASP_TOK_QUOTED_IDENT : RASP_TOK_STRING;
         scan_quoted_string(lex, limit, i, i, (char)c, allow_bs, closed_type, out_tok);

@@ -33,21 +33,26 @@ typedef int (*rasp_json_leaf_cb)(
     void *ctx
 );
 
+typedef enum {
+    RASP_JSON_INVALID = 0, /* Not JSON */
+    RASP_JSON_COMPLETE,    /* One well-formed document */
+    RASP_JSON_CUT          /* Well-formed as far as it goes, but the input ended early */
+} rasp_json_status_t;
+
 /*
  * Extract leaf strings from JSON with ZERO malloc/free calls.
  * Iterative parser supporting up to 1024 nesting levels and UTF-16 surrogate pairs (emoji).
  *
  * Strings are decoded in place, so json is modified and there is no limit on string length.
- * Returns 1 if the whole input was one well-formed document, 0 otherwise (strings seen before
- * the error have still been reported).
+ * Strings seen before an error or the end of the input have still been reported.
  */
-int rasp_json_extract_strings(char *json, size_t len, rasp_json_leaf_cb cb, void *ctx);
+rasp_json_status_t rasp_json_extract_strings(char *json, size_t len, rasp_json_leaf_cb cb, void *ctx);
 
 /*
  * Same as rasp_json_extract_strings, plus optional key_cb invoked for every JSON object key
  * (allowing detection of SQLi payloads injected via object/array keys).
  */
-int rasp_json_extract_all(
+rasp_json_status_t rasp_json_extract_all(
     char *json,
     size_t len,
     rasp_json_leaf_cb leaf_cb,

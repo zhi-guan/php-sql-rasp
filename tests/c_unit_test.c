@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
@@ -29,6 +30,28 @@ static int g_passed = 0;
     g_passed++; \
 } while (0)
 
+/* Never returns NULL */
+static void *xmalloc(size_t n) {
+    void *p = malloc(n);
+    if (!p) {
+        abort();
+    }
+    return p;
+}
+
+/* Write a short formatted piece at dst and return its length */
+static size_t appendf(char *dst, const char *fmt, ...) {
+    char piece[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(piece, sizeof(piece), fmt, ap);
+    va_end(ap);
+    ASSERT_TRUE(n >= 0 && (size_t)n < sizeof(piece));
+    memcpy(dst, piece, (size_t)n + 1);
+    g_passed--; /* A helper, not a test assertion */
+    return (size_t)n;
+}
+
 /* ==================== 1. JSON Extractor & Escaper Tests ==================== */
 
 typedef struct {
@@ -52,11 +75,10 @@ static int test_json_cb(const char *k, size_t klen, const char *v, size_t vlen, 
 }
 
 /* The extractors decode in place: run them on a heap copy (exact size, so ASan sees overruns) */
-static int extract_all_copy(const char *json, size_t len, rasp_json_leaf_cb leaf_cb, rasp_json_leaf_cb key_cb, void *ctx) {
-    char *copy = (char *)malloc(len ? len : 1);
-    ASSERT_TRUE(copy != NULL);
+static rasp_json_status_t extract_all_copy(const char *json, size_t len, rasp_json_leaf_cb leaf_cb, rasp_json_leaf_cb key_cb, void *ctx) {
+    char *copy = (char *)xmalloc(len ? len : 1);
     memcpy(copy, json, len);
-    int ok = rasp_json_extract_all(copy, len, leaf_cb, key_cb, ctx);
+    rasp_json_status_t ok = rasp_json_extract_all(copy, len, leaf_cb, key_cb, ctx);
     free(copy);
     return ok;
 }
@@ -119,23 +141,31 @@ static void test_json_module(void) {
     ASSERT_STR_EQ(kcol.vals[1], "id=1 OR 1=1 -- ");
 
     /* Strings longer than any internal buffer are reported in full, escapes included */
-    char *long_json = (char *)malloc(20064);
-    ASSERT_TRUE(long_json != NULL);
+    char *long_json = (char *)xmalloc(20064);
     size_t lp = (size_t)snprintf(long_json, 64, "{\"id\":\"1 OR 1=1 \\u002f*");
     memset(long_json + lp, 'a', 20000);
     lp += 20000;
     lp += (size_t)snprintf(long_json + lp, 16, "*\\/\"}");
     size_t long_seen = 0;
-    ASSERT_TRUE(extract_all_copy(long_json, lp, count_long_cb, NULL, &long_seen) == 1);
+    ASSERT_TRUE(extract_all_copy(long_json, lp, count_long_cb, NULL, &long_seen) == RASP_JSON_COMPLETE);
     ASSERT_TRUE(long_seen == strlen("1 OR 1=1 /*") + 20000 + 2);
     free(long_json);
 
     /* The return value tells real JSON from form bodies that merely look like it */
     memset(&kcol, 0, sizeof(kcol));
-    ASSERT_TRUE(extract_all_copy(" {\"a\":[1,-2.5e3,true,null]} ", 28, test_json_cb, NULL, &kcol) == 1);
-    ASSERT_TRUE(extract_all_copy("{&id=1+OR+1%3D1", 15, test_json_cb, NULL, &kcol) == 0);
-    ASSERT_TRUE(extract_all_copy("[&id=1+OR+1%3D1&x=]", 19, test_json_cb, NULL, &kcol) == 0);
-    ASSERT_TRUE(extract_all_copy("{}&id=1", 7, test_json_cb, NULL, &kcol) == 0);
+    ASSERT_TRUE(extract_all_copy(" {\"a\":[1,-2.5e3,true,null]} ", 28, test_json_cb, NULL, &kcol) == RASP_JSON_COMPLETE);
+    ASSERT_TRUE(extract_all_copy("{&id=1+OR+1%3D1", 15, test_json_cb, NULL, &kcol) == RASP_JSON_INVALID);
+    ASSERT_TRUE(extract_all_copy("[&id=1+OR+1%3D1&x=]", 19, test_json_cb, NULL, &kcol) == RASP_JSON_INVALID);
+    /* Every proper prefix of a document is "cut", never "not JSON" */
+    const char *doc = "{\"a\\u00e9\": [\"x\\n\", true, false, null, -1.5], \"b\": {}}";
+    for (size_t cut = 1; cut < strlen(doc); cut++) {
+        ASSERT_TRUE(extract_all_copy(doc, cut, test_json_cb, NULL, &kcol) == RASP_JSON_CUT);
+    }
+    ASSERT_TRUE(extract_all_copy(doc, strlen(doc), test_json_cb, NULL, &kcol) == RASP_JSON_COMPLETE);
+    memset(&kcol, 0, sizeof(kcol));
+    ASSERT_TRUE(extract_all_copy("\"\\u0027 OR 1=1\"", 15, test_json_cb, NULL, &kcol) == RASP_JSON_COMPLETE);
+    ASSERT_STR_EQ(kcol.vals[0], "' OR 1=1");
+    ASSERT_TRUE(extract_all_copy("{}&id=1", 7, test_json_cb, NULL, &kcol) == RASP_JSON_INVALID);
 
     /* JSON escaping (zero-alloc fixed buffer + bounded) */
     char esc_storage[64];
@@ -305,8 +335,7 @@ static void test_detector_zero_fp(void) {
 
     /* 10. Oversized (>64KB) legitimate INSERT with huge text containing ; -- SLEEP(5) must NOT false-positive! */
     size_t body_len = 80000;
-    char *big_ok = (char *)malloc(body_len + 256);
-    ASSERT_TRUE(big_ok != NULL);
+    char *big_ok = (char *)xmalloc(body_len + 256);
     size_t off = (size_t)snprintf(big_ok, 128, "INSERT INTO articles (body) VALUES ('");
     /* Put hostile-looking text near both head (byte 100) and tail (byte 79500) INSIDE the string literal */
     const char *chunk = "normal article text; SLEEP(5); -- not sql; /* comment */ ";
@@ -326,8 +355,7 @@ static void test_detector_zero_fp(void) {
 
     /* 11. Oversized (>64KB) legitimate multi-row batch INSERT must NOT false-positive! */
     size_t batch_cap = 100000;
-    char *batch = (char *)malloc(batch_cap);
-    ASSERT_TRUE(batch != NULL);
+    char *batch = (char *)xmalloc(batch_cap);
     size_t bpos = (size_t)snprintf(batch, batch_cap, "INSERT INTO t (id, txt) VALUES ");
     for (int i = 0; i < 3200 && bpos + 64 < batch_cap; i++) {
         bpos += (size_t)snprintf(batch + bpos, batch_cap - bpos, "%s(%d,'row %d; -- text')", i ? "," : "", i, i);
@@ -562,8 +590,7 @@ static void test_detector_rule_b(void) {
 
     /* 9. Oversized SQL tail injection detection (both spaces and after 70KB string literal) */
     size_t big_len = 70000;
-    char *big = (char *)malloc(big_len + 64);
-    ASSERT_TRUE(big != NULL);
+    char *big = (char *)xmalloc(big_len + 64);
     memcpy(big, "INSERT INTO t VALUES ", 21);
     memset(big + 21, ' ', big_len - 21);
     strcpy(big + big_len, "(1); DROP TABLE t");
@@ -580,8 +607,7 @@ static void test_detector_rule_b(void) {
     free(big);
 
     /* 10. Dense SQL (<64KB) with injection past token #4096 AND >4KB before end (middle blind spot!) */
-    char *dense = (char *)malloc(60000);
-    ASSERT_TRUE(dense != NULL);
+    char *dense = (char *)xmalloc(60000);
     size_t pos = (size_t)snprintf(dense, 60000, "SELECT * FROM t WHERE id IN (");
     for (int i = 0; i < 2500; i++) {
         pos += (size_t)snprintf(dense + pos, 60000 - pos, "%s%d", i ? "," : "", i);
@@ -598,8 +624,7 @@ static void test_detector_rule_b(void) {
     free(dense);
 
     /* 11. Rule A in middle blind spot (>4096 tokens before AND >4KB after) */
-    char *dense_a = (char *)malloc(60000);
-    ASSERT_TRUE(dense_a != NULL);
+    char *dense_a = (char *)xmalloc(60000);
     pos = (size_t)snprintf(dense_a, 60000, "SELECT * FROM t WHERE id IN (");
     for (int i = 0; i < 2500; i++) {
         pos += (size_t)snprintf(dense_a + pos, 60000 - pos, "%s%d", i ? "," : "", i);
@@ -663,73 +688,70 @@ static void test_review_regressions(void) {
 
     /* More inputs than one batch, payload last */
     enum { N = 5000 };
-    rasp_input_item_t *flood = (rasp_input_item_t *)calloc(N, sizeof(*flood));
-    char (*fv)[16] = (char (*)[16])calloc(N, 16);
-    ASSERT_TRUE(flood != NULL && fv != NULL);
+    rasp_input_item_t *flood = (rasp_input_item_t *)xmalloc(N * sizeof(*flood));
+    char (*fv)[16] = (char (*)[16])xmalloc(N * 16);
     for (int i = 0; i < N; i++) {
         snprintf(fv[i], 16, "(p%d", i);
+        memset(&flood[i], 0, sizeof(flood[i]));
         flood[i].source = "GET"; flood[i].key = "k"; flood[i].val = fv[i]; flood[i].val_len = strlen(fv[i]);
     }
     flood[N - 1] = payload;
-    char *all = (char *)malloc(N * 8 + 128);
-    ASSERT_TRUE(all != NULL);
-    size_t o = (size_t)sprintf(all, "UPDATE t SET a='");
+    char *all = (char *)xmalloc(N * 8 + 128);
+    size_t o = appendf(all, "UPDATE t SET a='");
     for (int i = 0; i < N - 1; i++) {
-        o += (size_t)sprintf(all + o, "%s", fv[i]); /* every flood value occurs, harmlessly */
+        o += appendf(all + o, "%s", fv[i]); /* every flood value occurs, harmlessly */
     }
-    o += (size_t)sprintf(all + o, "' WHERE id=2");
+    o += appendf(all + o, "' WHERE id=2");
     expect(all, o, flood, N, MY, "-", 0);
-    o += (size_t)sprintf(all + o, " AND x=1 OR 1=1");
+    o += appendf(all + o, " AND x=1 OR 1=1");
     expect(all, o, flood, N, MY, "RASP_SQLI_TOKEN_BREAK", 1);
     free(all); free(fv); free(flood);
 
     /* Position in large statements: tail beyond 4 MB, middle beyond 64 KB */
     size_t pad = 5u * 1024u * 1024u;
-    char *big = (char *)malloc(pad * 2 + 256);
-    ASSERT_TRUE(big != NULL);
+    char *big = (char *)xmalloc(pad * 2 + 256);
     rasp_input_item_t slp[] = {{"GET", "id", "1 OR SLEEP(5)", 13, 0}};
-    o = (size_t)sprintf(big, "UPDATE t SET a='");
+    o = appendf(big, "UPDATE t SET a='");
     memset(big + o, 'a', pad); o += pad;
     size_t head = o;
-    o += (size_t)sprintf(big + o, "' WHERE id=1");
+    o += appendf(big + o, "' WHERE id=1");
     expect(big, o, slp, 1, MY, "-", 0);
-    o += (size_t)sprintf(big + o, " OR SLEEP(5)");
+    o += appendf(big + o, " OR SLEEP(5)");
     expect(big, o, slp, 1, MY, "RASP_SQLI_TOKEN_BREAK", 1);
     expect(big, o, NULL, 0, MY, "SQLI_DANGEROUS_FUNC", 1);
     o = head;
-    o += (size_t)sprintf(big + o, "', id=1 OR SLEEP(5), b='");
+    o += appendf(big + o, "', id=1 OR SLEEP(5), b='");
     memset(big + o, 'b', pad); o += pad;
-    o += (size_t)sprintf(big + o, "'");
+    o += appendf(big + o, "'");
     expect(big, o, slp, 1, MY, "RASP_SQLI_TOKEN_BREAK", 1);
     expect(big, o, NULL, 0, MY, "SQLI_DANGEROUS_FUNC", 1);
 
     /* Patterns straddling every possible token-buffer boundary, padded with comments */
     for (int k = 0; k < 24; k++) {
-        o = (size_t)sprintf(big, "SELECT 1");
+        o = appendf(big, "SELECT 1");
         for (int i = 0; i < RASP_TOK_SCRATCH_CAP / 2 - 12 + k / 2; i++) {
-            o += (size_t)sprintf(big + o, ",1");
+            o += appendf(big + o, ",1");
         }
         if (k & 1) {
-            o += (size_t)sprintf(big + o, " x");
+            o += appendf(big + o, " x");
         }
         size_t base = o;
-        o += (size_t)sprintf(big + o, ", sleep");
+        o += appendf(big + o, ", sleep");
         for (int i = 0; i < 40; i++) {
-            o += (size_t)sprintf(big + o, "/**/");
+            o += appendf(big + o, "/**/");
         }
-        o += (size_t)sprintf(big + o, "(5)");
+        o += appendf(big + o, "(5)");
         expect(big, o, NULL, 0, MY, "SQLI_DANGEROUS_FUNC", 1);
         o = base;
-        o += (size_t)sprintf(big + o, " INTO sleep (a, b) VALUES (1,2)");
+        o += appendf(big + o, " INTO a.b.sleep (a, b) VALUES (1,2)");
         expect(big, o, NULL, 0, MY, "-", 0);
     }
     free(big);
 
     /* Input crafted to exhaust the comparison budget is reported, not waved through */
     size_t lit = 4000000, vlen = 600000;
-    char *self = (char *)malloc(lit + 64);
-    char *vbuf = (char *)malloc(12 * vlen);
-    ASSERT_TRUE(self != NULL && vbuf != NULL);
+    char *self = (char *)xmalloc(lit + 64);
+    char *vbuf = (char *)xmalloc(12 * vlen);
     rasp_input_item_t crafted[12];
     memset(vbuf, 'a', 12 * vlen);
     for (size_t i = 0; i < 12; i++) {
@@ -738,9 +760,9 @@ static void test_review_regressions(void) {
         crafted[i].val_len = vlen;
         vbuf[i * vlen + vlen - 1000 - i] = ' ';
     }
-    o = (size_t)sprintf(self, "INSERT INTO t VALUES ('");
+    o = appendf(self, "INSERT INTO t VALUES ('");
     memset(self + o, 'a', lit); o += lit;
-    o += (size_t)sprintf(self + o, "')");
+    o += appendf(self + o, "')");
     expect(self, o, crafted, 12, MY, "RASP_INPUT_COMPLEXITY", 1);
     free(self); free(vbuf);
 
@@ -770,6 +792,13 @@ static void test_review_regressions(void) {
     EXPECT_B("INSERT INTO `sleep` (user_id, hours) VALUES (1, 8)", MY, "-", 0);
     EXPECT_B("INSERT INTO \"public\".\"sleep\" (user_id) VALUES (1)", PG, "-", 0);
     EXPECT_B("CREATE TABLE IF NOT EXISTS sleep (id INT)", MY, "-", 0);
+
+    EXPECT_B("INSERT INTO public.sleep (user_id) VALUES (1)", PG, "-", 0);
+    EXPECT_B("INSERT INTO db.public.sleep (user_id) VALUES (1)", PG, "-", 0);
+    EXPECT_B("SELECT mariadb_schema.sleep(5)", MY, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT mariadb_schema.`sleep`(5)", MY, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT \"pg_sleep\"(5)", AU, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT \"pg_sleep\", 5", AU, "-", 0);
 
     /* COPY ... PROGRAM only as a PostgreSQL statement */
     EXPECT_B("SELECT id, copy FROM program WHERE id = 3", MY, "-", 0);
@@ -932,6 +961,7 @@ static void test_whitelist_and_logger(void) {
     ASSERT_TRUE(rasp_ratelimiter_allow(&rl, stack_a, 2, "RULE1", 2, 1003, &dropped) == 0);
     /* Same framework frame, different endpoint: independent budget */
     ASSERT_TRUE(rasp_ratelimiter_allow(&rl, stack_b, 2, "RULE1", 2, 1003, &dropped) == 1 && dropped == 0);
+    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, stack_b, 2, "RULE1", 2, 1003, NULL) == 1);
     /* New window reports what was dropped */
     ASSERT_TRUE(rasp_ratelimiter_allow(&rl, stack_a, 2, "RULE1", 2, 1061, &dropped) == 1 && dropped == 2);
 
@@ -968,8 +998,7 @@ static void test_whitelist_and_logger(void) {
     unlink(log_path);
 
     /* Logger: huge 16KB URL must NOT crowd out "sql" or break JSON format! */
-    char *huge_url = (char *)malloc(16384);
-    ASSERT_TRUE(huge_url != NULL);
+    char *huge_url = (char *)xmalloc(16384);
     huge_url[0] = '/';
     memset(huge_url + 1, 'x', 16382);
     huge_url[16383] = '\0';

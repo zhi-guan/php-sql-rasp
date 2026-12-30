@@ -106,6 +106,7 @@ static int store_grow(rasp_input_store_t *store) {
     memcpy(items, store->items, store->count * sizeof(*items));
     if (store->items != store->fixed_items) {
         efree(store->items);
+        store->spill_total -= store->cap * sizeof(*items);
     }
     store->items = items;
     store->cap   = new_cap;
@@ -124,8 +125,15 @@ static void store_add_item(
         return;
     }
 
+    /* Collected before the last index build */
+    if (rasp_input_sorted_contains(store->items, store->index_count, val, val_len)) {
+        return;
+    }
     /* Skip repeats (same value in $_POST and the raw body); bounded so flooding stays linear */
     size_t recent = store->count > RASP_INPUT_MAX_ITEMS ? store->count - RASP_INPUT_MAX_ITEMS : 0;
+    if (recent < store->index_count) {
+        recent = store->index_count;
+    }
     for (size_t i = store->count; i > recent; i--) {
         const rasp_input_item_t *it = &store->items[i - 1];
         if (it->val_len == val_len && memcmp(it->val, val, val_len) == 0) {
@@ -344,9 +352,10 @@ static void collect_from_body(rasp_input_store_t *store, HashTable *ht_post) {
     }
     zend_off_t end_pos = php_stream_tell(stream);
     size_t size = end_pos > 0 ? (size_t)end_pos : 0;
+    int truncated = 0;
     if (size > RASP_MAX_BODY) {
         size = RASP_MAX_BODY;
-        store->incomplete = 1;
+        truncated = 1;
     }
 
     char stack_buf[RASP_BODY_STACK_BUF + 1];
@@ -356,8 +365,11 @@ static void collect_from_body(rasp_input_store_t *store, HashTable *ht_post) {
             buf = (char *)emalloc(size + 1);
         } else {
             size = RASP_BODY_STACK_BUF;
-            store->incomplete = 1;
+            truncated = 1;
         }
+    }
+    if (truncated) {
+        store->incomplete = 1;
     }
 
     php_stream_rewind(stream);
@@ -369,8 +381,14 @@ static void collect_from_body(rasp_input_store_t *store, HashTable *ht_post) {
     }
 
     int is_json = 0;
-    if (p < len && (buf[p] == '{' || buf[p] == '[')) {
-        is_json = rasp_json_extract_all(buf + p, len - p, on_json_string, on_json_string, store);
+    if (p < len && buf[p] == '"' && len <= RASP_MAX_RAW_BODY) {
+        /* Could be used as a JSON string or as plain text: keep both readings */
+        store_add_item(store, "BODY", "raw", 3, buf, len);
+    }
+    if (p < len && (buf[p] == '{' || buf[p] == '[' || buf[p] == '"')) {
+        rasp_json_status_t st = rasp_json_extract_all(buf + p, len - p, on_json_string, on_json_string, store);
+        /* If we cut the body short ourselves, an early end does not make it something else */
+        is_json = (st == RASP_JSON_COMPLETE) || (st == RASP_JSON_CUT && truncated);
         if (!is_json) {
             /* Not JSON after all, e.g. a form body starting with '{'. Parsing changed buf: reload. */
             php_stream_rewind(stream);

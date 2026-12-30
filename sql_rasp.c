@@ -193,6 +193,29 @@ static const char *rasp_get_server_str(const char *key, size_t key_len) {
     return NULL;
 }
 
+/* Internal classes and methods live as long as the process: look them up once, at MINIT */
+static struct {
+    zend_class_entry *base;
+    zend_class_entry *mysql;  /* PHP 8.4+ driver subclasses, NULL if absent */
+    zend_class_entry *pgsql;
+    zend_class_entry *sqlite;
+    zend_function    *get_attribute;
+} g_pdo;
+
+static void rasp_lookup_pdo_symbols(void) {
+    memset(&g_pdo, 0, sizeof(g_pdo));
+    g_pdo.base = zend_hash_str_find_ptr(CG(class_table), "pdo", sizeof("pdo") - 1);
+    if (!g_pdo.base) {
+        return;
+    }
+    g_pdo.get_attribute = zend_hash_str_find_ptr(&g_pdo.base->function_table, "getattribute", sizeof("getattribute") - 1);
+#if RASP_HAS_PDO_SUBCLASSES
+    g_pdo.mysql  = zend_hash_str_find_ptr(CG(class_table), "pdo\\mysql", sizeof("pdo\\mysql") - 1);
+    g_pdo.pgsql  = zend_hash_str_find_ptr(CG(class_table), "pdo\\pgsql", sizeof("pdo\\pgsql") - 1);
+    g_pdo.sqlite = zend_hash_str_find_ptr(CG(class_table), "pdo\\sqlite", sizeof("pdo\\sqlite") - 1);
+#endif
+}
+
 static rasp_dialect_t rasp_resolve_pdo_dialect(zval *this_ptr) {
     if (!this_ptr || Z_TYPE_P(this_ptr) != IS_OBJECT) {
         return RASP_DIALECT_AUTO;
@@ -203,9 +226,17 @@ static rasp_dialect_t rasp_resolve_pdo_dialect(zval *this_ptr) {
      * is freed, so a later PostgreSQL connection could inherit MySQL rules.
      */
     rasp_dialect_t dialect = RASP_DIALECT_AUTO;
+    for (zend_class_entry *ce = Z_OBJCE_P(this_ptr); ce && ce != g_pdo.base; ce = ce->parent) {
+        if (ce == g_pdo.mysql)  return RASP_DIALECT_MYSQL;
+        if (ce == g_pdo.pgsql)  return RASP_DIALECT_PGSQL;
+        if (ce == g_pdo.sqlite) return RASP_DIALECT_STANDARD;
+    }
+    if (!g_pdo.get_attribute) {
+        return dialect;
+    }
     int had_exception = (EG(exception) != NULL);
     zval name;
-    if (rasp_pdo_driver_name(this_ptr, &name) == SUCCESS) {
+    if (rasp_pdo_driver_name(g_pdo.get_attribute, this_ptr, &name) == SUCCESS) {
         if (Z_TYPE(name) == IS_STRING) {
             if (rasp_str_eq_ci(Z_STRVAL(name), "mysql")) {
                 dialect = RASP_DIALECT_MYSQL;
@@ -488,10 +519,12 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
 
     /* Rate-limited structured JSON logging */
     unsigned long suppressed = 0;
+    /* Without a stack fall back to the hooked method, not the URI: a client could vary that per request */
+    const char *const label_frame[] = { slot->label };
     if (rasp_ratelimiter_allow(
             &RASP_G(ratelimiter),
-            frame_ptrs,
-            frame_count,
+            frame_count > 0 ? (const char *const *)frame_ptrs : label_frame,
+            frame_count > 0 ? frame_count : 1,
             dres.rule_id,
             RASP_G(log_rate_limit_per_min),
             time(NULL),
@@ -688,6 +721,7 @@ static PHP_GSHUTDOWN_FUNCTION(sql_rasp) {
 static PHP_MINIT_FUNCTION(sql_rasp) {
     REGISTER_INI_ENTRIES();
     rasp_log_set_fallback(rasp_php_log_fallback);
+    rasp_lookup_pdo_symbols();
     rasp_install_all_hooks();
     return SUCCESS;
 }

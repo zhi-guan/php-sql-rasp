@@ -27,10 +27,10 @@ Single phpt test, using a built image:
 
 ```bash
 docker run --rm sql-rasp-test:php85 sh -c \
-  'NO_INTERACTION=1 TEST_PHP_ARGS="-d extension=sql_rasp.so" make test TESTS=tests/001_pdo_safe_and_block.phpt'
+  'NO_INTERACTION=1 php run-tests.php -p /usr/local/bin/php -q --show-diff -d extension=sql_rasp.so tests/001_pdo_safe_and_block.phpt'
 ```
 
-With a local PHP toolchain: `phpize && ./configure --enable-sql-rasp && make`, then the same `make test` with `TEST_PHP_ARGS="-d extension=$PWD/modules/sql_rasp.so"`.
+With a local PHP toolchain: `phpize && ./configure --enable-sql-rasp && make`, then `NO_INTERACTION=1 make test TESTS=tests/001_pdo_safe_and_block.phpt`. `make test` already loads the built module; do not also pass `-d extension=`, the "already loaded" warning fails the tests.
 
 ## Architecture
 
@@ -57,7 +57,7 @@ A new Rule B rule touches: the bitmask and default masks in `rasp_detector.h`, `
 - **No `malloc`/`free` on the request path.** Use the fixed buffers in module globals or the stack; this prevents leaks across `zend_bailout()` in long-lived FPM workers. Inputs and bodies that outgrow them use `emalloc`, after checking `rasp_has_memory_headroom()`. The exception is whitelist reloads.
 - **Fail open and silent.** A missing whitelist or unwritable log path must never raise a PHP error; logging falls back to the PHP error log.
 - **Never modify the SQL or user input.**
-- Blocking requires both `mode=block` and a block-level rule. `block_action=abort` sends the 403 body and bails out under web SAPIs but throws `RuntimeException` in CLI, so phpt tests only exercise the exception path. `block_action=exception` throws `PDOException` for PDO and returns `false` for mysqli.
+- Blocking requires both `mode=block` and a block-level rule. `block_action=abort` sends the 403 body and bails out under web SAPIs but throws `RuntimeException` in CLI; phpt test 009 covers the 403 path through the built-in web server. `block_action=exception` throws `PDOException` for PDO and returns `false` for mysqli.
 - NTS PHP-FPM is the target. Swoole/Hyperf coroutines are out of scope because they share the process globals.
 
 ## Test notes

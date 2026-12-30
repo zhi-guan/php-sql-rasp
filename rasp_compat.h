@@ -69,15 +69,9 @@ static inline int rasp_has_memory_headroom(size_t size) {
 
 /*
  * PDO driver name of a PDO object ("mysql", "pgsql", ...), written to out_name.
- * Calls PDO::getAttribute() itself, never an override in a userland subclass.
+ * get_attribute must be PDO::getAttribute() itself, never an override in a userland subclass.
  */
-static inline int rasp_pdo_driver_name(zval *pdo, zval *out_name) {
-    zend_class_entry *ce = zend_hash_str_find_ptr(CG(class_table), "pdo", sizeof("pdo") - 1);
-    zend_function *fn = ce ? zend_hash_str_find_ptr(&ce->function_table, "getattribute", sizeof("getattribute") - 1) : NULL;
-    if (!fn) {
-        return FAILURE;
-    }
-
+static inline int rasp_pdo_driver_name(zend_function *get_attribute, zval *pdo, zval *out_name) {
     zval arg;
     ZVAL_LONG(&arg, 16); /* PDO::ATTR_DRIVER_NAME */
     ZVAL_UNDEF(out_name);
@@ -92,7 +86,7 @@ static inline int rasp_pdo_driver_name(zval *pdo, zval *out_name) {
     fci.retval           = out_name;
     fci.param_count      = 1;
     fci.params           = &arg;
-    fcc.function_handler = fn;
+    fcc.function_handler = get_attribute;
     fcc.called_scope     = Z_OBJCE_P(pdo);
     fcc.object           = Z_OBJ_P(pdo);
     return zend_call_function(&fci, &fcc);

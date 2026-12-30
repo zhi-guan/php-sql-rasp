@@ -135,8 +135,8 @@ flowchart TD
 
 ### 4.1 Stage 0: Fast Path（性能与稳定性防线）
 1. **长度与前缀过滤**：
-   - `sql_len < 12` 直接放行；
-   - 忽略前导空白后，若以 `SET `、`BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK`、`SAVEPOINT`、`SHOW `、`DESCRIBE `、`DESC `、`EXPLAIN ` 开头（不区分大小写），直接放行；
+   - `sql_len < 6` 直接放行；
+   - 仅放行经过严格校验的单条固定语句：事务控制（`BEGIN` / `COMMIT` / `ROLLBACK` / `START TRANSACTION` 等完整匹配）、`SET NAMES <字符集>`、`SAVEPOINT <名称>`、不含 `WHERE`/`LIKE` 的 `SHOW`、`DESC`/`DESCRIBE <表>`；含分号、括号、注释符的一律进入检测，`EXPLAIN` 与其他 `SET` 不跳过；
    - 不按长度截断：任意长度的 SQL 都完整扫描（只检测首尾会留下可被填充数据利用的盲区）。
 2. **白名单命中**：
    - 先匹配 `REQUEST_URI` 前缀与 `sql_prefix`；

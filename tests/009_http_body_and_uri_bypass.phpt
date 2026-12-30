@@ -53,6 +53,12 @@ if (strpos($uri, '/late') === 0) {
     exit;
 }
 
+if (strpos($uri, '/bare') === 0) {
+    $pdo->prepare("SELECT * FROM users WHERE id = " . json_decode($raw));
+    echo "OK";
+    exit;
+}
+
 if (strpos($uri, '/pick') === 0) {
     // Uses one field of a (possibly padded) JSON or form body
     $data = json_decode($raw, true);
@@ -162,12 +168,17 @@ $cases = [
     'brace_form' => ['PUT', '/pick', 'application/x-www-form-urlencoded', '{&id=' . urlencode($inj)],
     'brack_form' => ['PUT', '/pick', 'application/x-www-form-urlencoded', '[&id=' . urlencode($inj) . '&x=]'],
     'late_body'  => ['PUT', '/late', 'application/x-www-form-urlencoded', 'pad=' . str_repeat('a', 20000) . '&id=' . urlencode($inj)],
+    'bare_json'  => ['POST', '/bare', 'application/json', '"1 \u004fR 1=1"'],
     'big_ok'     => ['POST', '/pick', 'application/json', json_encode(['pad' => str_repeat("it's; fine -- ", 30000), 'id' => '1'])],
 ];
+// Over the 8 MB inspection limit: allowed, reported as incomplete, and not reparsed as a form
+$cases['huge_json'] = ['POST', '/pick', 'application/json', json_encode(['id' => '1', 'pad' => str_repeat('a (b)=c&', 1100000)])];
 foreach ($cases as $name => $c) {
     [$code] = send_http($port, $c[0], $c[1], $c[2], $c[3]);
     echo "$name=$code\n";
 }
+
+echo "incomplete_logged=", substr_count(file_get_contents($logFile), '"rule":"RASP_INPUT_INCOMPLETE"'), "\n";
 
 // 11. Every log line is valid JSON on its own, whatever bytes the request contained
 send_http($port, 'POST', '/pick', 'application/x-www-form-urlencoded', "id=1+OR+1%3D1+%C3%22,%22action%22:%22x%E0%0A{%22forged%22:1}%0A");
@@ -204,5 +215,8 @@ pad_value=403
 brace_form=403
 brack_form=403
 late_body=403
+bare_json=403
 big_ok=200
+huge_json=200
+incomplete_logged=1
 log_bad=0 log_forged=0

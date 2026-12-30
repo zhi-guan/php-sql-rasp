@@ -60,6 +60,19 @@ sql_rasp.rule_b_audit_rules = SQLI_COMMENT_TRUNC,SQLI_SENSITIVE_META,SQLI_UNION_
 sql_rasp.log_rate_limit_per_min = 60
 ```
 
+## 规则与告警
+
+| 规则 ID | 级别 | 含义 |
+| :--- | :--- | :--- |
+| `RASP_SQLI_TOKEN_BREAK` | 阻断 | 外部入参破坏了 SQL 词法结构（规则 A） |
+| `RASP_INPUT_COMPLEXITY` | 阻断 | 入参与 SQL 的比较量超过上限，仅刻意构造的数据会触及 |
+| `RASP_INPUT_INCOMPLETE` | 仅记录 | 请求体超过 8 MB 或内存余量不足，部分入参未检查（每个请求最多一条） |
+| `SQLI_*` | 可配置 | 规则 B，级别由 `rule_b_block_rules` / `rule_b_audit_rules` 决定 |
+
+- `RASP_INPUT_COMPLEXITY` 与规则 A 一样不能通过 `rule_b_*` 降级，只能用白名单豁免，或设 `rule_a_enabled = 0` 关闭整个规则 A。
+- 若 MySQL 可执行注释（`/*!版本号 ... */`）使用了过多不同的版本号，`SQLI_COMMENT_TRUNC` 会按阻断级处理。
+- “阻断”级规则只在 `sql_rasp.mode = block` 时真正拦截。灰度阶段建议对以上规则 ID 分别配置告警。
+
 ## 本地测试
 
 ### 1. 纯 C 核心单元测试（含 ASan / UBSan 内存检测）

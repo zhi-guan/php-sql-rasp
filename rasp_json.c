@@ -141,6 +141,7 @@ typedef struct {
     rasp_json_leaf_cb key_cb;
     void             *ctx;
     int               stop;
+    int               cut;     /* Input ended in the middle of a token */
     /* Bitset for up to 1024 container nesting levels (1 = object, 0 = array) */
     uint8_t           container_is_obj[RASP_JSON_MAX_DEPTH / 8];
     /* Key stack for the first 32 levels; deeper levels reuse the top slot */
@@ -242,7 +243,7 @@ static int jp_parse_string(json_parser_t *p, char **out_str, size_t *out_len) {
             continue;
         }
         if (p->pos >= p->len) {
-            return -1;
+            break;
         }
         char esc = p->src[p->pos++];
         switch (esc) {
@@ -253,7 +254,11 @@ static int jp_parse_string(json_parser_t *p, char **out_str, size_t *out_len) {
             case 't': *w++ = '\t'; break;
             case 'u': {
                 unsigned int cp = 0;
-                if (p->pos + 4 > p->len || jp_parse_hex4(p->src + p->pos, &cp) != 0) {
+                if (p->pos + 4 > p->len) {
+                    p->cut = 1;
+                    return -1;
+                }
+                if (jp_parse_hex4(p->src + p->pos, &cp) != 0) {
                     return -1;
                 }
                 p->pos += 4;
@@ -275,6 +280,7 @@ static int jp_parse_string(json_parser_t *p, char **out_str, size_t *out_len) {
             default: *w++ = esc; break; /* \" \\ \/ */
         }
     }
+    p->cut = 1;
     return -1;
 }
 
@@ -289,6 +295,10 @@ static int jp_parse_primitive(json_parser_t *p) {
     if (avail >= 5 && memcmp(s, "false", 5) == 0) {
         p->pos += 5;
         return 0;
+    }
+    if (avail < 5 && (memcmp(s, "true", avail) == 0 || memcmp(s, "null", avail) == 0 || memcmp(s, "false", avail) == 0)) {
+        p->cut = 1;
+        return -1;
     }
     size_t n = 0;
     while (n < avail && ((s[n] >= '0' && s[n] <= '9') || s[n] == '-' || s[n] == '+' ||
@@ -308,7 +318,7 @@ typedef enum {
     JS_EXPECT_AFTER_VALUE
 } jp_state_t;
 
-int rasp_json_extract_all(
+rasp_json_status_t rasp_json_extract_all(
     char *json,
     size_t len,
     rasp_json_leaf_cb leaf_cb,
@@ -316,7 +326,7 @@ int rasp_json_extract_all(
     void *ctx
 ) {
     if (!json || len == 0 || (!leaf_cb && !key_cb)) {
-        return 0;
+        return RASP_JSON_INVALID;
     }
 
     json_parser_t p;
@@ -327,6 +337,7 @@ int rasp_json_extract_all(
     p.key_cb  = key_cb;
     p.ctx     = ctx;
     p.stop    = 0;
+    p.cut     = 0;
     memset(p.container_is_obj, 0, sizeof(p.container_is_obj));
     p.key_stack[0][0] = '\0';
     p.key_len_stack[0] = 0;
@@ -488,10 +499,15 @@ int rasp_json_extract_all(
         }
     }
 
-    /* Complete only if one whole value was read and nothing but whitespace follows */
-    return !p.stop && state == JS_EXPECT_AFTER_VALUE && depth == 0 && p.pos >= p.len;
+    if (p.cut) {
+        return RASP_JSON_CUT;
+    }
+    if (p.stop || p.pos < p.len) {
+        return RASP_JSON_INVALID; /* Stopped by a callback, or at a syntax error */
+    }
+    return (state == JS_EXPECT_AFTER_VALUE && depth == 0) ? RASP_JSON_COMPLETE : RASP_JSON_CUT;
 }
 
-int rasp_json_extract_strings(char *json, size_t len, rasp_json_leaf_cb cb, void *ctx) {
+rasp_json_status_t rasp_json_extract_strings(char *json, size_t len, rasp_json_leaf_cb cb, void *ctx) {
     return rasp_json_extract_all(json, len, cb, NULL, ctx);
 }

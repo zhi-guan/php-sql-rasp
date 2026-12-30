@@ -49,7 +49,7 @@ void rasp_ratelimiter_init(rasp_ratelimiter_t *rl);
  * Rate limit per origin, i.e. per rule and whole call stack: in ORM projects the innermost frame is
  * always the same framework file, so it cannot tell endpoints apart.
  * Returns 1 if the event may be logged, and sets *suppressed to the number of events of the same
- * origin dropped in the previous window. limit <= 0 disables rate limiting.
+ * origin dropped in the previous window (suppressed may be NULL). limit <= 0 disables rate limiting.
  */
 int rasp_ratelimiter_allow(
     rasp_ratelimiter_t *rl,

@@ -55,7 +55,9 @@ int rasp_ratelimiter_allow(
     time_t now,
     unsigned long *suppressed
 ) {
-    *suppressed = 0;
+    if (suppressed) {
+        *suppressed = 0;
+    }
     if (!rl || limit_per_min <= 0) {
         return 1;
     }
@@ -69,7 +71,7 @@ int rasp_ratelimiter_allow(
     rasp_rl_slot_t *slot = &rl->slots[h % RASP_RL_BUCKETS];
 
     if (slot->hash != h || (now - slot->window_start) >= 60) {
-        if (slot->hash == h) {
+        if (suppressed && slot->hash == h) {
             *suppressed = slot->suppressed;
         }
         slot->hash         = h;

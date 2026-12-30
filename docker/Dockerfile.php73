@@ -1,0 +1,18 @@
+FROM php:7.3-cli-bullseye
+
+RUN sed -i 's|deb.debian.org|archive.debian.org|g; s|security.debian.org|archive.debian.org|g' /etc/apt/sources.list \
+    && echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99no-check-valid-until \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends autoconf gcc g++ make pkg-config libsqlite3-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && docker-php-ext-install pdo pdo_mysql mysqli
+
+WORKDIR /src/sql_rasp
+COPY . .
+
+RUN phpize \
+    && ./configure --enable-sql-rasp \
+    && make -j$(nproc) \
+    && make install \
+    && php -d extension=sql_rasp.so --ri sql_rasp \
+    && NO_INTERACTION=1 TEST_PHP_ARGS="-d extension=sql_rasp.so" make test

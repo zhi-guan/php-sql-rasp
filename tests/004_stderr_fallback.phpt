@@ -2,9 +2,9 @@
 sql_rasp: empty log_path silently falls back to stderr with valid JSON
 --EXTENSIONS--
 sql_rasp
-pdo
 pdo_sqlite
 --INI--
+error_log=
 sql_rasp.mode=audit
 sql_rasp.service_name=stderr-test-svc
 sql_rasp.log_path=

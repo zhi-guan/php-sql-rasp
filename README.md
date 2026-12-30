@@ -32,18 +32,20 @@ php -d extension=sql_rasp.so --ri sql_rasp
 extension = sql_rasp.so
 
 ; off | audit (先观测) | block (拦截)
+; 支持不加引号的 off / 0 / false，也支持 "off"
 sql_rasp.mode = audit
 
 ; 服务名（日志聚合用）
 sql_rasp.service_name = SASS-online-member
 
-; 日志文件路径；留空或不可写时不报错，自动输出到 stderr
-sql_rasp.log_path =
+; 日志文件路径（生产 FPM 强烈建议配置可写路径，避免受 FPM zlog 单行长度限制）
+; 留空或不可写时不报错，自动降级走 PHP error_log / FPM SAPI 日志通道（不会因 catch_workers_output=no 丢弃）
+sql_rasp.log_path = /var/log/php/sql_rasp.log
 
 ; 阻断方式: abort (默认，HTTP 返回 403 JSON 并中止请求) | exception (PDO 抛 PDOException / mysqli 返回 false)
 sql_rasp.block_action = abort
 sql_rasp.block_http_code = 403
-sql_rasp.block_response_body = {"code":403,"msg":"Forbidden: illegal SQL detected"}
+sql_rasp.block_response_body = '{"code":403,"msg":"Forbidden: illegal SQL detected"}'
 
 ; 可选白名单文件路径；留空则不启用、不报错
 sql_rasp.whitelist_file =

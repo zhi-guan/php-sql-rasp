@@ -47,4 +47,25 @@ static inline void rasp_activate_auto_global(const char *name, size_t len) {
 #endif
 }
 
+/* PHP 7.3 php_log_err takes non-const char*, PHP 8+ takes const char* */
+static inline void rasp_php_log_message(const char *msg) {
+#if PHP_VERSION_ID >= 80000
+    php_log_err(msg);
+#else
+    php_log_err((char *)msg);
+#endif
+}
+
+/* Cast an object with __toString() to IS_STRING across PHP 7.3 ~ 8.5 */
+static inline int rasp_cast_object_to_string(zval *obj_zv, zval *out_str) {
+    if (!obj_zv || Z_TYPE_P(obj_zv) != IS_OBJECT || !Z_OBJ_HANDLER_P(obj_zv, cast_object)) {
+        return FAILURE;
+    }
+#if PHP_VERSION_ID >= 80000
+    return Z_OBJ_HANDLER_P(obj_zv, cast_object)(Z_OBJ_P(obj_zv), out_str, IS_STRING);
+#else
+    return Z_OBJ_HANDLER_P(obj_zv, cast_object)(obj_zv, out_str, IS_STRING);
+#endif
+}
+
 #endif /* RASP_COMPAT_H */

@@ -188,8 +188,8 @@ sql_rasp.mode = audit
 ; 服务名（便于多服务日志聚合）
 sql_rasp.service_name = SASS-online-mainsite
 
-; 日志文件路径：留空或文件不可写时不报错，自动静默降级输出到 stderr
-sql_rasp.log_path =
+; 日志文件路径：生产 FPM 强烈建议配置可写路径；留空或不可写时不报错，自动降级走 PHP error_log / FPM SAPI 日志通道
+sql_rasp.log_path = /var/log/php/sql_rasp.log
 
 ; 可选白名单文件路径：留空则默认不启用、不报错；后续按需指定本地文件或挂载 K8s ConfigMap
 sql_rasp.whitelist_file =
@@ -198,7 +198,7 @@ sql_rasp.whitelist_file =
 ;          exception (PDO 抛 PDOException / mysqli 返回 false，交由框架处理)
 sql_rasp.block_action = abort
 sql_rasp.block_http_code = 403
-sql_rasp.block_response_body = {"code":403,"msg":"Forbidden: illegal SQL detected"}
+sql_rasp.block_response_body = '{"code":403,"msg":"Forbidden: illegal SQL detected"}'
 
 ; 性能与防 DoS 保护阈值
 sql_rasp.max_sql_len = 65536

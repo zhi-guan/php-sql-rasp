@@ -4,13 +4,15 @@
 extern zend_module_entry sql_rasp_module_entry;
 #define phpext_sql_rasp_ptr &sql_rasp_module_entry
 
-#define PHP_SQL_RASP_VERSION "0.1.0"
+#define PHP_SQL_RASP_VERSION "0.2.0"
 
 #include "rasp_compat.h"
 #include "rasp_tokenizer.h"
 #include "rasp_input.h"
 #include "rasp_whitelist.h"
 #include "rasp_logger.h"
+
+#define RASP_PDO_CACHE_CAP 32
 
 typedef enum {
     RASP_MODE_OFF = 0,
@@ -20,8 +22,14 @@ typedef enum {
 
 typedef enum {
     RASP_ACTION_ABORT = 0,      /* Default: HTTP 403 JSON + zend_bailout (CLI -> RuntimeException) */
-    RASP_ACTION_EXCEPTION = 1   /* PDO -> PDOException, mysqli -> return false */
+    RASP_ACTION_EXCEPTION = 1   /* PDO -> PDOException, mysqli -> return false / ctor throws */
 } rasp_block_action_t;
+
+typedef struct {
+    uint32_t       obj_handle;
+    rasp_dialect_t dialect;
+    int            valid;
+} rasp_pdo_cache_entry_t;
 
 ZEND_BEGIN_MODULE_GLOBALS(sql_rasp)
     /* INI settings */
@@ -48,11 +56,12 @@ ZEND_BEGIN_MODULE_GLOBALS(sql_rasp)
      * Fixed-size per-worker buffers (NTS single-threaded):
      * ZERO malloc/realloc/free on the entire request/SQL/JSON/logging hot path.
      */
-    rasp_input_store_t  inputs;
-    rasp_token_t        tok_scratch[RASP_TOK_SCRATCH_CAP];
-    rasp_whitelist_t    whitelist;
-    rasp_ratelimiter_t  ratelimiter;
-    int                 in_hook; /* Re-entrancy guard */
+    rasp_input_store_t     inputs;
+    rasp_token_t           tok_scratch[RASP_TOK_SCRATCH_CAP];
+    rasp_whitelist_t       whitelist;
+    rasp_ratelimiter_t     ratelimiter;
+    rasp_pdo_cache_entry_t pdo_cache[RASP_PDO_CACHE_CAP];
+    int                    in_hook; /* Re-entrancy guard */
 ZEND_END_MODULE_GLOBALS(sql_rasp)
 
 ZEND_EXTERN_MODULE_GLOBALS(sql_rasp)

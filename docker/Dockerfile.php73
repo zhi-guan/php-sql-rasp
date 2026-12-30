@@ -5,7 +5,7 @@ RUN sed -i 's|deb.debian.org|archive.debian.org|g; s|security.debian.org|archive
     && apt-get update \
     && apt-get install -y --no-install-recommends autoconf gcc g++ make pkg-config libsqlite3-dev \
     && rm -rf /var/lib/apt/lists/* \
-    && docker-php-ext-install pdo pdo_mysql mysqli
+    && docker-php-ext-install pdo_mysql mysqli
 
 WORKDIR /src/sql_rasp
 COPY . .
@@ -15,4 +15,4 @@ RUN phpize \
     && make -j$(nproc) \
     && make install \
     && php -d extension=sql_rasp.so --ri sql_rasp \
-    && NO_INTERACTION=1 TEST_PHP_ARGS="-d extension=sql_rasp.so" make test
+    && NO_INTERACTION=1 php run-tests.php -p /usr/local/bin/php -q --show-diff -d extension=sql_rasp.so tests/

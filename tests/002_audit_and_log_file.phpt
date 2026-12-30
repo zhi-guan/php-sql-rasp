@@ -2,7 +2,6 @@
 sql_rasp: audit mode logs to file and does not block; UNION SELECT is audit-only by default
 --EXTENSIONS--
 sql_rasp
-pdo
 pdo_sqlite
 --INI--
 sql_rasp.mode=block

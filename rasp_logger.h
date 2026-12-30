@@ -33,6 +33,14 @@ typedef struct {
     size_t                   stack_count;
 } rasp_log_event_t;
 
+/*
+ * Optional fallback log sink (e.g. PHP's php_log_err / SAPI log channel).
+ * Receives NUL-terminated JSON line without trailing newline.
+ */
+typedef void (*rasp_log_fallback_fn)(const char *msg, size_t len);
+
+void rasp_log_set_fallback(rasp_log_fallback_fn fn);
+
 void rasp_ratelimiter_init(rasp_ratelimiter_t *rl);
 
 /* Returns 1 if allowed to log, 0 if rate-limited. limit <= 0 disables rate limiting. */
@@ -40,7 +48,8 @@ int rasp_ratelimiter_allow(rasp_ratelimiter_t *rl, const char *key1, const char 
 
 /*
  * Write structured JSON line to log_path.
- * If log_path is NULL/empty or cannot be opened/written, silently falls back to stderr.
+ * If log_path is NULL/empty or cannot be opened/written, delegates to registered fallback sink
+ * (PHP error_log / FPM SAPI log channel) or stderr in standalone C mode.
  */
 void rasp_log_emit(const char *log_path, const rasp_log_event_t *ev);
 

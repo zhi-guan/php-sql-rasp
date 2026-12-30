@@ -21,8 +21,8 @@
 
 ZEND_DECLARE_MODULE_GLOBALS(sql_rasp)
 
-#define RASP_MAX_STACK_FRAMES 8
-#define RASP_MAX_HOOK_SLOTS   20
+#define RASP_MAX_STACK_FRAMES 32
+#define RASP_MAX_HOOK_SLOTS   24
 
 typedef struct {
     zend_function *fn;
@@ -31,6 +31,8 @@ typedef struct {
     const char    *label;
     uint32_t       sql_arg_index; /* 1-based argument index */
     int            is_pdo;
+    int            is_ctor;       /* 1 for constructors like mysqli_stmt::__construct */
+    rasp_dialect_t dialect;
     int            active;
 } rasp_hook_slot_t;
 
@@ -63,6 +65,9 @@ RASP_DEFINE_TRAMPOLINE(15)
 RASP_DEFINE_TRAMPOLINE(16)
 RASP_DEFINE_TRAMPOLINE(17)
 RASP_DEFINE_TRAMPOLINE(18)
+RASP_DEFINE_TRAMPOLINE(19)
+RASP_DEFINE_TRAMPOLINE(20)
+RASP_DEFINE_TRAMPOLINE(21)
 
 static int rasp_str_eq_ci(const char *a, const char *b) {
     if (!a || !b) {
@@ -78,6 +83,14 @@ static int rasp_str_eq_ci(const char *a, const char *b) {
     return (*a == '\0' && *b == '\0');
 }
 
+/* Fallback logger routed through PHP error_log / FPM SAPI log channel (never lost when catch_workers_output=no) */
+static void rasp_php_log_fallback(const char *msg, size_t len) {
+    (void)len;
+    if (msg && msg[0] != '\0') {
+        rasp_php_log_message(msg);
+    }
+}
+
 /* ==================== INI Update Handlers ==================== */
 
 static PHP_INI_MH(OnUpdateRaspMode) {
@@ -85,8 +98,22 @@ static PHP_INI_MH(OnUpdateRaspMode) {
     if (rc != SUCCESS) {
         return rc;
     }
-    const char *v = (new_value && ZSTR_LEN(new_value) > 0) ? ZSTR_VAL(new_value) : "audit";
-    if (rasp_str_eq_ci(v, "off") || rasp_str_eq_ci(v, "0") || rasp_str_eq_ci(v, "false")) {
+    if (!new_value) {
+        RASP_G(mode) = RASP_MODE_AUDIT;
+        return SUCCESS;
+    }
+    /*
+     * PHP INI parser converts unquoted off / false / no / none to "" (empty string).
+     * Treat empty string as RASP_MODE_OFF so `sql_rasp.mode = off` reliably disables RASP!
+     */
+    if (ZSTR_LEN(new_value) == 0) {
+        RASP_G(mode) = RASP_MODE_OFF;
+        return SUCCESS;
+    }
+    const char *v = ZSTR_VAL(new_value);
+    if (rasp_str_eq_ci(v, "off") || rasp_str_eq_ci(v, "0") ||
+        rasp_str_eq_ci(v, "false") || rasp_str_eq_ci(v, "no") ||
+        rasp_str_eq_ci(v, "none")) {
         RASP_G(mode) = RASP_MODE_OFF;
     } else if (rasp_str_eq_ci(v, "block")) {
         RASP_G(mode) = RASP_MODE_BLOCK;
@@ -145,7 +172,7 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("sql_rasp.log_rate_limit_per_min", "60", PHP_INI_SYSTEM, OnUpdateLong, log_rate_limit_per_min, zend_sql_rasp_globals, sql_rasp_globals)
 PHP_INI_END()
 
-/* ==================== Request Context Helpers ==================== */
+/* ==================== Request Context & Dialect Helpers ==================== */
 
 static const char *rasp_get_server_str(const char *key, size_t key_len) {
     rasp_activate_auto_global("_SERVER", sizeof("_SERVER") - 1);
@@ -166,6 +193,62 @@ static const char *rasp_get_server_str(const char *key, size_t key_len) {
         return Z_STRVAL_P(val);
     }
     return NULL;
+}
+
+static rasp_dialect_t rasp_resolve_pdo_dialect(zval *this_ptr) {
+    if (!this_ptr || Z_TYPE_P(this_ptr) != IS_OBJECT) {
+        return RASP_DIALECT_AUTO;
+    }
+
+    zend_class_entry *ce = Z_OBJCE_P(this_ptr);
+    if (ce && ce->name) {
+        if (rasp_str_eq_ci(ZSTR_VAL(ce->name), "pdo\\mysql")) {
+            return RASP_DIALECT_MYSQL;
+        }
+        if (rasp_str_eq_ci(ZSTR_VAL(ce->name), "pdo\\pgsql")) {
+            return RASP_DIALECT_PGSQL;
+        }
+        if (rasp_str_eq_ci(ZSTR_VAL(ce->name), "pdo\\sqlite")) {
+            return RASP_DIALECT_STANDARD;
+        }
+    }
+
+    uint32_t handle = Z_OBJ_HANDLE_P(this_ptr);
+    size_t idx = handle % RASP_PDO_CACHE_CAP;
+    if (RASP_G(pdo_cache)[idx].valid && RASP_G(pdo_cache)[idx].obj_handle == handle) {
+        return RASP_G(pdo_cache)[idx].dialect;
+    }
+
+    rasp_dialect_t dialect = RASP_DIALECT_AUTO;
+    zend_object *prev_exc = EG(exception);
+
+    zval fn_name, arg, retval;
+    ZVAL_STRINGL(&fn_name, "getAttribute", sizeof("getAttribute") - 1);
+    ZVAL_LONG(&arg, 16); /* PDO::ATTR_DRIVER_NAME == 16 across PHP 5.1 ~ 8.5 */
+    ZVAL_UNDEF(&retval);
+
+    if (call_user_function(NULL, this_ptr, &fn_name, &retval, 1, &arg) == SUCCESS) {
+        if (Z_TYPE(retval) == IS_STRING) {
+            if (rasp_str_eq_ci(Z_STRVAL(retval), "mysql")) {
+                dialect = RASP_DIALECT_MYSQL;
+            } else if (rasp_str_eq_ci(Z_STRVAL(retval), "pgsql")) {
+                dialect = RASP_DIALECT_PGSQL;
+            } else if (rasp_str_eq_ci(Z_STRVAL(retval), "sqlite")) {
+                dialect = RASP_DIALECT_STANDARD;
+            }
+        }
+        zval_ptr_dtor(&retval);
+    }
+    zval_ptr_dtor(&fn_name);
+
+    if (!prev_exc && EG(exception)) {
+        zend_clear_exception();
+    }
+
+    RASP_G(pdo_cache)[idx].obj_handle = handle;
+    RASP_G(pdo_cache)[idx].dialect    = dialect;
+    RASP_G(pdo_cache)[idx].valid      = 1;
+    return dialect;
 }
 
 static size_t rasp_collect_backtrace(char frame_bufs[RASP_MAX_STACK_FRAMES][384], const char *frame_ptrs[RASP_MAX_STACK_FRAMES]) {
@@ -207,12 +290,15 @@ static int rasp_is_cli_sapi(void) {
 static void rasp_throw_exception_by_name(const char *class_lower, size_t class_len, zend_long code, const char *rule_id) {
     zend_class_entry *ce = zend_hash_str_find_ptr(CG(class_table), class_lower, class_len);
     if (!ce) {
+        ce = zend_hash_str_find_ptr(CG(class_table), "runtimeexception", sizeof("runtimeexception") - 1);
+    }
+    if (!ce) {
         ce = zend_ce_exception;
     }
     zend_throw_exception_ex(ce, code, "SQL RASP blocked illegal SQL [%s]", rule_id ? rule_id : "SQLI");
 }
 
-static void rasp_execute_block(int is_pdo, const char *rule_id, zval *return_value) {
+static void rasp_execute_block(int is_pdo, int is_ctor, const char *rule_id, zval *return_value) {
     if (RASP_G(block_action) == RASP_ACTION_ABORT) {
         if (!rasp_is_cli_sapi()) {
             zend_long http_code = RASP_G(block_http_code);
@@ -250,6 +336,8 @@ static void rasp_execute_block(int is_pdo, const char *rule_id, zval *return_val
     RASP_G(in_hook) = 0;
     if (is_pdo) {
         rasp_throw_exception_by_name("pdoexception", sizeof("pdoexception") - 1, 42000, rule_id);
+    } else if (is_ctor) {
+        rasp_throw_exception_by_name("mysqli_sql_exception", sizeof("mysqli_sql_exception") - 1, 42000, rule_id);
     }
     RETVAL_FALSE;
 }
@@ -272,13 +360,57 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
         return;
     }
 
-    zval *sql_zv = ZEND_CALL_ARG(execute_data, slot->sql_arg_index);
-    if (!sql_zv) {
+    zval *raw_arg = ZEND_CALL_ARG(execute_data, slot->sql_arg_index);
+    if (!raw_arg) {
         slot->orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
+    zval *sql_zv = raw_arg;
     ZVAL_DEREF(sql_zv);
+
+    zval tmp_str;
+    int has_tmp_str = 0;
+
+    /*
+     * Support objects implementing __toString() / Stringable (e.g. ORM Expression/Raw objects).
+     * When strict_types=1 is active in the caller, PHP will reject the object with TypeError
+     * without calling __toString(), so pass straight through to orig_handler.
+     * Otherwise cast once and replace the by-value call frame arg to prevent double __toString()
+     * side effects and TOCTOU bypasses.
+     */
+    if (Z_TYPE_P(sql_zv) == IS_OBJECT) {
+        if (ZEND_ARG_USES_STRICT_TYPES()) {
+            slot->orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+            return;
+        }
+        ZVAL_UNDEF(&tmp_str);
+        if (rasp_cast_object_to_string(sql_zv, &tmp_str) == SUCCESS &&
+            !EG(exception) &&
+            Z_TYPE(tmp_str) == IS_STRING) {
+            if (Z_TYPE_P(raw_arg) == IS_OBJECT) {
+                zval_ptr_dtor(raw_arg);
+                ZVAL_COPY_VALUE(raw_arg, &tmp_str);
+                sql_zv = raw_arg;
+            } else {
+                sql_zv = &tmp_str;
+                has_tmp_str = 1;
+            }
+        } else {
+            if (Z_TYPE(tmp_str) != IS_UNDEF) {
+                zval_ptr_dtor(&tmp_str);
+            }
+            if (EG(exception)) {
+                return;
+            }
+            slot->orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
+            return;
+        }
+    }
+
     if (Z_TYPE_P(sql_zv) != IS_STRING || Z_STRLEN_P(sql_zv) == 0) {
+        if (has_tmp_str) {
+            zval_ptr_dtor(&tmp_str);
+        }
         slot->orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
@@ -288,6 +420,9 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
 
     /* Fast path before touching globals/inputs/whitelist */
     if (rasp_sql_fast_skip(sql, sql_len)) {
+        if (has_tmp_str) {
+            zval_ptr_dtor(&tmp_str);
+        }
         slot->orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
@@ -304,11 +439,13 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
     const char *uri = rasp_get_server_str("REQUEST_URI", sizeof("REQUEST_URI") - 1);
     if (uri && rasp_whitelist_match_uri(&RASP_G(whitelist), uri, NULL)) {
         RASP_G(in_hook) = 0;
+        if (has_tmp_str) zval_ptr_dtor(&tmp_str);
         slot->orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
     if (rasp_whitelist_match_sql(&RASP_G(whitelist), sql, sql_len, NULL)) {
         RASP_G(in_hook) = 0;
+        if (has_tmp_str) zval_ptr_dtor(&tmp_str);
         slot->orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
@@ -319,11 +456,17 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
         rasp_input_collect_once(&RASP_G(inputs), max_items);
     }
 
+    rasp_dialect_t dialect = slot->dialect;
+    if (dialect == RASP_DIALECT_AUTO && slot->is_pdo) {
+        dialect = rasp_resolve_pdo_dialect(getThis());
+    }
+
     rasp_detect_config_t dcfg;
     dcfg.rule_a_enabled    = RASP_G(rule_a_enabled) ? 1 : 0;
     dcfg.rule_b_block_mask = RASP_G(rule_b_block_mask);
     dcfg.rule_b_audit_mask = RASP_G(rule_b_audit_mask);
     dcfg.max_sql_len       = RASP_G(max_sql_len) > 0 ? (size_t)RASP_G(max_sql_len) : 65536;
+    dcfg.dialect           = dialect;
 
     rasp_detect_result_t dres;
     rasp_detect_sql(
@@ -337,8 +480,23 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
         &dres
     );
 
+    /*
+     * Overflow Rule A fallback: if an attacker flooded > max_input_items suspicious parameters,
+     * stream-scan remaining live inputs whenever no block-level match has occurred yet.
+     */
+    if (dcfg.rule_a_enabled && RASP_G(inputs).truncated && (!dres.matched || !dres.is_block_level)) {
+        const rasp_input_item_t *ov_hit = rasp_input_scan_overflow(&RASP_G(inputs), sql, sql_len, &dcfg);
+        if (ov_hit) {
+            dres.matched        = 1;
+            dres.is_block_level = 1;
+            dres.rule_id        = "RASP_SQLI_TOKEN_BREAK";
+            dres.matched_input  = ov_hit;
+        }
+    }
+
     if (!dres.matched) {
         RASP_G(in_hook) = 0;
+        if (has_tmp_str) zval_ptr_dtor(&tmp_str);
         slot->orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
@@ -347,17 +505,19 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
     if ((uri && rasp_whitelist_match_uri(&RASP_G(whitelist), uri, dres.rule_id)) ||
         rasp_whitelist_match_sql(&RASP_G(whitelist), sql, sql_len, dres.rule_id)) {
         RASP_G(in_hook) = 0;
+        if (has_tmp_str) zval_ptr_dtor(&tmp_str);
         slot->orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
 
-    /* Collect PHP stack trace only on detection hit */
+    /* Collect PHP stack trace only on detection hit (up to 32 frames for deep ORM stacks) */
     char frame_bufs[RASP_MAX_STACK_FRAMES][384];
     const char *frame_ptrs[RASP_MAX_STACK_FRAMES];
     size_t frame_count = rasp_collect_backtrace(frame_bufs, frame_ptrs);
 
     if (frame_count > 0 && rasp_whitelist_match_stack(&RASP_G(whitelist), frame_ptrs, frame_count, dres.rule_id)) {
         RASP_G(in_hook) = 0;
+        if (has_tmp_str) zval_ptr_dtor(&tmp_str);
         slot->orig_handler(INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }
@@ -394,8 +554,12 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
         rasp_log_emit(RASP_G(log_path), &ev);
     }
 
+    if (has_tmp_str) {
+        zval_ptr_dtor(&tmp_str);
+    }
+
     if (should_block) {
-        rasp_execute_block(slot->is_pdo, dres.rule_id, return_value);
+        rasp_execute_block(slot->is_pdo, slot->is_ctor, dres.rule_id, return_value);
         return;
     }
 
@@ -421,6 +585,8 @@ static void rasp_install_method_hook(
     const char *label,
     uint32_t sql_arg_index,
     int is_pdo,
+    int is_ctor,
+    rasp_dialect_t dialect,
     zif_handler trampoline
 ) {
     zend_class_entry *ce = zend_hash_str_find_ptr(CG(class_table), class_lower, strlen(class_lower));
@@ -442,6 +608,8 @@ static void rasp_install_method_hook(
     g_hooks[slot_idx].label         = label;
     g_hooks[slot_idx].sql_arg_index = sql_arg_index;
     g_hooks[slot_idx].is_pdo        = is_pdo;
+    g_hooks[slot_idx].is_ctor       = is_ctor;
+    g_hooks[slot_idx].dialect       = dialect;
     g_hooks[slot_idx].active        = 1;
 
     fn->internal_function.handler = trampoline;
@@ -452,6 +620,7 @@ static void rasp_install_function_hook(
     const char *func_lower,
     const char *label,
     uint32_t sql_arg_index,
+    rasp_dialect_t dialect,
     zif_handler trampoline
 ) {
     zend_function *fn = zend_hash_str_find_ptr(CG(function_table), func_lower, strlen(func_lower));
@@ -468,6 +637,8 @@ static void rasp_install_function_hook(
     g_hooks[slot_idx].label         = label;
     g_hooks[slot_idx].sql_arg_index = sql_arg_index;
     g_hooks[slot_idx].is_pdo        = 0;
+    g_hooks[slot_idx].is_ctor       = 0;
+    g_hooks[slot_idx].dialect       = dialect;
     g_hooks[slot_idx].active        = 1;
 
     fn->internal_function.handler = trampoline;
@@ -477,37 +648,42 @@ static void rasp_install_all_hooks(void) {
     memset(g_hooks, 0, sizeof(g_hooks));
 
     /* PDO base class (PHP 7.3 ~ 8.5) */
-    rasp_install_method_hook(0, "pdo", "prepare", "PDO::prepare", 1, 1, rasp_trampoline_0);
-    rasp_install_method_hook(1, "pdo", "query",   "PDO::query",   1, 1, rasp_trampoline_1);
-    rasp_install_method_hook(2, "pdo", "exec",    "PDO::exec",    1, 1, rasp_trampoline_2);
+    rasp_install_method_hook(0, "pdo", "prepare", "PDO::prepare", 1, 1, 0, RASP_DIALECT_AUTO, rasp_trampoline_0);
+    rasp_install_method_hook(1, "pdo", "query",   "PDO::query",   1, 1, 0, RASP_DIALECT_AUTO, rasp_trampoline_1);
+    rasp_install_method_hook(2, "pdo", "exec",    "PDO::exec",    1, 1, 0, RASP_DIALECT_AUTO, rasp_trampoline_2);
 
 #if RASP_HAS_PDO_SUBCLASSES
     /* PHP 8.4+ driver subclasses (skipped automatically if they inherit PDO's hooked handler) */
-    rasp_install_method_hook(3, "pdo\\mysql", "prepare", "Pdo\\Mysql::prepare", 1, 1, rasp_trampoline_3);
-    rasp_install_method_hook(4, "pdo\\mysql", "query",   "Pdo\\Mysql::query",   1, 1, rasp_trampoline_4);
-    rasp_install_method_hook(5, "pdo\\mysql", "exec",    "Pdo\\Mysql::exec",    1, 1, rasp_trampoline_5);
-    rasp_install_method_hook(6, "pdo\\pgsql", "prepare", "Pdo\\Pgsql::prepare", 1, 1, rasp_trampoline_6);
-    rasp_install_method_hook(7, "pdo\\pgsql", "query",   "Pdo\\Pgsql::query",   1, 1, rasp_trampoline_7);
-    rasp_install_method_hook(8, "pdo\\pgsql", "exec",    "Pdo\\Pgsql::exec",    1, 1, rasp_trampoline_8);
+    rasp_install_method_hook(3, "pdo\\mysql", "prepare", "Pdo\\Mysql::prepare", 1, 1, 0, RASP_DIALECT_MYSQL, rasp_trampoline_3);
+    rasp_install_method_hook(4, "pdo\\mysql", "query",   "Pdo\\Mysql::query",   1, 1, 0, RASP_DIALECT_MYSQL, rasp_trampoline_4);
+    rasp_install_method_hook(5, "pdo\\mysql", "exec",    "Pdo\\Mysql::exec",    1, 1, 0, RASP_DIALECT_MYSQL, rasp_trampoline_5);
+    rasp_install_method_hook(6, "pdo\\pgsql", "prepare", "Pdo\\Pgsql::prepare", 1, 1, 0, RASP_DIALECT_PGSQL, rasp_trampoline_6);
+    rasp_install_method_hook(7, "pdo\\pgsql", "query",   "Pdo\\Pgsql::query",   1, 1, 0, RASP_DIALECT_PGSQL, rasp_trampoline_7);
+    rasp_install_method_hook(8, "pdo\\pgsql", "exec",    "Pdo\\Pgsql::exec",    1, 1, 0, RASP_DIALECT_PGSQL, rasp_trampoline_8);
 #endif
 
     /* mysqli OOP methods */
-    rasp_install_method_hook(9,  "mysqli", "query",       "mysqli::query",       1, 0, rasp_trampoline_9);
-    rasp_install_method_hook(10, "mysqli", "real_query",  "mysqli::real_query",  1, 0, rasp_trampoline_10);
-    rasp_install_method_hook(11, "mysqli", "multi_query", "mysqli::multi_query", 1, 0, rasp_trampoline_11);
-    rasp_install_method_hook(12, "mysqli", "prepare",     "mysqli::prepare",     1, 0, rasp_trampoline_12);
+    rasp_install_method_hook(9,  "mysqli", "query",       "mysqli::query",       1, 0, 0, RASP_DIALECT_MYSQL, rasp_trampoline_9);
+    rasp_install_method_hook(10, "mysqli", "real_query",  "mysqli::real_query",  1, 0, 0, RASP_DIALECT_MYSQL, rasp_trampoline_10);
+    rasp_install_method_hook(11, "mysqli", "multi_query", "mysqli::multi_query", 1, 0, 0, RASP_DIALECT_MYSQL, rasp_trampoline_11);
+    rasp_install_method_hook(12, "mysqli", "prepare",     "mysqli::prepare",     1, 0, 0, RASP_DIALECT_MYSQL, rasp_trampoline_12);
 #if RASP_HAS_MYSQLI_EXECUTE_QUERY
-    rasp_install_method_hook(13, "mysqli", "execute_query", "mysqli::execute_query", 1, 0, rasp_trampoline_13);
+    rasp_install_method_hook(13, "mysqli", "execute_query", "mysqli::execute_query", 1, 0, 0, RASP_DIALECT_MYSQL, rasp_trampoline_13);
 #endif
 
     /* mysqli procedural functions (arg 1 = $link, arg 2 = $query) */
-    rasp_install_function_hook(14, "mysqli_query",       "mysqli_query",       2, rasp_trampoline_14);
-    rasp_install_function_hook(15, "mysqli_real_query",  "mysqli_real_query",  2, rasp_trampoline_15);
-    rasp_install_function_hook(16, "mysqli_multi_query", "mysqli_multi_query", 2, rasp_trampoline_16);
-    rasp_install_function_hook(17, "mysqli_prepare",     "mysqli_prepare",     2, rasp_trampoline_17);
+    rasp_install_function_hook(14, "mysqli_query",       "mysqli_query",       2, RASP_DIALECT_MYSQL, rasp_trampoline_14);
+    rasp_install_function_hook(15, "mysqli_real_query",  "mysqli_real_query",  2, RASP_DIALECT_MYSQL, rasp_trampoline_15);
+    rasp_install_function_hook(16, "mysqli_multi_query", "mysqli_multi_query", 2, RASP_DIALECT_MYSQL, rasp_trampoline_16);
+    rasp_install_function_hook(17, "mysqli_prepare",     "mysqli_prepare",     2, RASP_DIALECT_MYSQL, rasp_trampoline_17);
 #if RASP_HAS_MYSQLI_EXECUTE_QUERY
-    rasp_install_function_hook(18, "mysqli_execute_query", "mysqli_execute_query", 2, rasp_trampoline_18);
+    rasp_install_function_hook(18, "mysqli_execute_query", "mysqli_execute_query", 2, RASP_DIALECT_MYSQL, rasp_trampoline_18);
 #endif
+
+    /* mysqli_stmt entry points */
+    rasp_install_method_hook(19, "mysqli_stmt", "__construct", "mysqli_stmt::__construct", 2, 0, 1, RASP_DIALECT_MYSQL, rasp_trampoline_19);
+    rasp_install_method_hook(20, "mysqli_stmt", "prepare",     "mysqli_stmt::prepare",     1, 0, 0, RASP_DIALECT_MYSQL, rasp_trampoline_20);
+    rasp_install_function_hook(21, "mysqli_stmt_prepare",      "mysqli_stmt_prepare",      2, RASP_DIALECT_MYSQL, rasp_trampoline_21);
 }
 
 static void rasp_restore_all_hooks(void) {
@@ -526,15 +702,15 @@ static PHP_GINIT_FUNCTION(sql_rasp) {
     ZEND_TSRMLS_CACHE_UPDATE();
 #endif
     memset(sql_rasp_globals, 0, sizeof(*sql_rasp_globals));
-    sql_rasp_globals->mode              = RASP_MODE_AUDIT;
-    sql_rasp_globals->block_action      = RASP_ACTION_ABORT;
-    sql_rasp_globals->block_http_code   = 403;
-    sql_rasp_globals->max_sql_len       = 65536;
-    sql_rasp_globals->max_input_items   = 128;
-    sql_rasp_globals->rule_a_enabled    = 1;
-    sql_rasp_globals->rule_b_block_mask = RASP_RULE_B_DEFAULT_BLOCK;
-    sql_rasp_globals->rule_b_audit_mask = RASP_RULE_B_DEFAULT_AUDIT;
-    sql_rasp_globals->log_rate_limit_per_min = 60;
+    sql_rasp_globals->mode                      = RASP_MODE_AUDIT;
+    sql_rasp_globals->block_action              = RASP_ACTION_ABORT;
+    sql_rasp_globals->block_http_code           = 403;
+    sql_rasp_globals->max_sql_len               = 65536;
+    sql_rasp_globals->max_input_items           = 128;
+    sql_rasp_globals->rule_a_enabled            = 1;
+    sql_rasp_globals->rule_b_block_mask         = RASP_RULE_B_DEFAULT_BLOCK;
+    sql_rasp_globals->rule_b_audit_mask         = RASP_RULE_B_DEFAULT_AUDIT;
+    sql_rasp_globals->log_rate_limit_per_min    = 60;
     sql_rasp_globals->whitelist_reload_interval = 30;
 
     rasp_input_store_init(&sql_rasp_globals->inputs);
@@ -549,12 +725,14 @@ static PHP_GSHUTDOWN_FUNCTION(sql_rasp) {
 
 static PHP_MINIT_FUNCTION(sql_rasp) {
     REGISTER_INI_ENTRIES();
+    rasp_log_set_fallback(rasp_php_log_fallback);
     rasp_install_all_hooks();
     return SUCCESS;
 }
 
 static PHP_MSHUTDOWN_FUNCTION(sql_rasp) {
     rasp_restore_all_hooks();
+    rasp_log_set_fallback(NULL);
     UNREGISTER_INI_ENTRIES();
     return SUCCESS;
 }
@@ -567,6 +745,7 @@ static PHP_RINIT_FUNCTION(sql_rasp) {
 #endif
     RASP_G(in_hook) = 0;
     rasp_input_store_reset(&RASP_G(inputs));
+    memset(RASP_G(pdo_cache), 0, sizeof(RASP_G(pdo_cache)));
     return SUCCESS;
 }
 
@@ -575,6 +754,7 @@ static PHP_RSHUTDOWN_FUNCTION(sql_rasp) {
     (void)module_number;
     RASP_G(in_hook) = 0;
     rasp_input_store_reset(&RASP_G(inputs));
+    memset(RASP_G(pdo_cache), 0, sizeof(RASP_G(pdo_cache)));
     return SUCCESS;
 }
 
@@ -588,9 +768,17 @@ static PHP_MINFO_FUNCTION(sql_rasp) {
     char count_buf[32];
     snprintf(count_buf, sizeof(count_buf), "%zu", hooked_count);
 
+    const char *eff_mode = "audit";
+    if (RASP_G(mode) == RASP_MODE_OFF) {
+        eff_mode = "off";
+    } else if (RASP_G(mode) == RASP_MODE_BLOCK) {
+        eff_mode = "block";
+    }
+
     php_info_print_table_start();
     php_info_print_table_header(2, "sql_rasp support", "enabled");
     php_info_print_table_row(2, "Extension Version", PHP_SQL_RASP_VERSION);
+    php_info_print_table_row(2, "Effective Mode", eff_mode);
     php_info_print_table_row(2, "Active DB Hooks", count_buf);
     php_info_print_table_end();
 

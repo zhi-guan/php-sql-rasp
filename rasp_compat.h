@@ -47,4 +47,61 @@ static inline void rasp_activate_auto_global(const char *name, size_t len) {
 #endif
 }
 
+/* PHP 7.3 php_log_err takes non-const char*, PHP 8+ takes const char* */
+static inline void rasp_php_log_message(const char *msg) {
+#if PHP_VERSION_ID >= 80000
+    php_log_err(msg);
+#else
+    php_log_err((char *)msg);
+#endif
+}
+
+/* Whether size more bytes fit under memory_limit, leaving 1/8 of it to the application */
+static inline int rasp_has_memory_headroom(size_t size) {
+    zend_long limit = PG(memory_limit);
+    if (limit <= 0) {
+        return 1;
+    }
+    size_t usable = (size_t)limit - (size_t)limit / 8;
+    size_t used   = zend_memory_usage(1);
+    return used < usable && size < usable - used;
+}
+
+/*
+ * PDO driver name of a PDO object ("mysql", "pgsql", ...), written to out_name.
+ * get_attribute must be PDO::getAttribute() itself, never an override in a userland subclass.
+ */
+static inline int rasp_pdo_driver_name(zend_function *get_attribute, zval *pdo, zval *out_name) {
+    zval arg;
+    ZVAL_LONG(&arg, 16); /* PDO::ATTR_DRIVER_NAME */
+    ZVAL_UNDEF(out_name);
+
+    zend_fcall_info fci;
+    zend_fcall_info_cache fcc;
+    memset(&fci, 0, sizeof(fci));
+    memset(&fcc, 0, sizeof(fcc));
+    fci.size             = sizeof(fci);
+    ZVAL_UNDEF(&fci.function_name);
+    fci.object           = Z_OBJ_P(pdo);
+    fci.retval           = out_name;
+    fci.param_count      = 1;
+    fci.params           = &arg;
+    fcc.function_handler = get_attribute;
+    fcc.called_scope     = Z_OBJCE_P(pdo);
+    fcc.object           = Z_OBJ_P(pdo);
+    return zend_call_function(&fci, &fcc);
+}
+
+/* Cast an object with __toString() to IS_STRING across PHP 7.3 ~ 8.5 */
+static inline int rasp_cast_object_to_string(zval *obj_zv, zval *out_str) {
+    if (!obj_zv || Z_TYPE_P(obj_zv) != IS_OBJECT || !Z_OBJ_HANDLER_P(obj_zv, cast_object)) {
+        return FAILURE;
+    }
+#if PHP_VERSION_ID >= 80000
+    return Z_OBJ_HANDLER_P(obj_zv, cast_object)(Z_OBJ_P(obj_zv), out_str, IS_STRING);
+#else
+    return Z_OBJ_HANDLER_P(obj_zv, cast_object)(obj_zv, out_str, IS_STRING);
+#endif
+}
+
 #endif /* RASP_COMPAT_H */

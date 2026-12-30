@@ -2,7 +2,6 @@
 sql_rasp: PDO parameterized query passes while SQLi concatenation blocks
 --EXTENSIONS--
 sql_rasp
-pdo
 pdo_sqlite
 --INI--
 sql_rasp.mode=block

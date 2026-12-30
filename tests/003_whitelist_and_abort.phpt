@@ -2,7 +2,6 @@
 sql_rasp: optional whitelist allows specific URI and default abort mode throws RuntimeException in CLI
 --EXTENSIONS--
 sql_rasp
-pdo
 pdo_sqlite
 --INI--
 sql_rasp.mode=block

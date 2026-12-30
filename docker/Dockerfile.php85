@@ -13,4 +13,4 @@ RUN phpize \
     && make -j$(nproc) \
     && make install \
     && php -d extension=sql_rasp.so --ri sql_rasp \
-    && NO_INTERACTION=1 TEST_PHP_ARGS="-d extension=sql_rasp.so" make test
+    && NO_INTERACTION=1 php run-tests.php -p /usr/local/bin/php -q --show-diff -d extension=sql_rasp.so tests/

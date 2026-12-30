@@ -4,7 +4,7 @@
 extern zend_module_entry sql_rasp_module_entry;
 #define phpext_sql_rasp_ptr &sql_rasp_module_entry
 
-#define PHP_SQL_RASP_VERSION "0.1.0"
+#define PHP_SQL_RASP_VERSION "0.2.0"
 
 #include "rasp_compat.h"
 #include "rasp_tokenizer.h"
@@ -20,7 +20,7 @@ typedef enum {
 
 typedef enum {
     RASP_ACTION_ABORT = 0,      /* Default: HTTP 403 JSON + zend_bailout (CLI -> RuntimeException) */
-    RASP_ACTION_EXCEPTION = 1   /* PDO -> PDOException, mysqli -> return false */
+    RASP_ACTION_EXCEPTION = 1   /* PDO -> PDOException, mysqli -> return false / ctor throws */
 } rasp_block_action_t;
 
 ZEND_BEGIN_MODULE_GLOBALS(sql_rasp)
@@ -34,8 +34,6 @@ ZEND_BEGIN_MODULE_GLOBALS(sql_rasp)
     rasp_block_action_t block_action;
     zend_long           block_http_code;
     char               *block_response_body;
-    zend_long           max_sql_len;
-    zend_long           max_input_items;
     zend_long           whitelist_reload_interval;
     zend_bool           rule_a_enabled;
     char               *rule_b_block_rules_str;
@@ -45,14 +43,15 @@ ZEND_BEGIN_MODULE_GLOBALS(sql_rasp)
     zend_long           log_rate_limit_per_min;
 
     /*
-     * Fixed-size per-worker buffers (NTS single-threaded):
-     * ZERO malloc/realloc/free on the entire request/SQL/JSON/logging hot path.
+     * Fixed-size per-worker buffers (NTS single-threaded): no persistent allocation on the
+     * request path. Oversized inputs spill into Zend request memory (see rasp_input.h).
      */
-    rasp_input_store_t  inputs;
-    rasp_token_t        tok_scratch[RASP_TOK_SCRATCH_CAP];
-    rasp_whitelist_t    whitelist;
-    rasp_ratelimiter_t  ratelimiter;
-    int                 in_hook; /* Re-entrancy guard */
+    rasp_input_store_t     inputs;
+    rasp_token_t           tok_scratch[RASP_TOK_SCRATCH_CAP];
+    rasp_whitelist_t       whitelist;
+    rasp_ratelimiter_t     ratelimiter;
+    int                    incomplete_reported; /* RASP_INPUT_INCOMPLETE logged for this request */
+    int                    in_hook; /* Re-entrancy guard */
 ZEND_END_MODULE_GLOBALS(sql_rasp)
 
 ZEND_EXTERN_MODULE_GLOBALS(sql_rasp)

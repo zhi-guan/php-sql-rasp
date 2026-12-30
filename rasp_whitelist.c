@@ -5,10 +5,22 @@
 #include <stdio.h>
 #include <sys/stat.h>
 
-#define RASP_WL_MAX_ENTRIES 4096
+#define RASP_WL_MAX_ENTRIES  4096
+#define RASP_WL_MAX_URI_NORM 2048
 
 static char wl_tolower(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static int wl_is_ws(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static int wl_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
 }
 
 static int wl_str_eq_ci(const char *a, const char *b) {
@@ -219,16 +231,144 @@ static int rule_matches(const char *entry_rule, const char *rule_id) {
     return wl_str_eq_ci(entry_rule, rule_id);
 }
 
+/*
+ * Normalize URI path to defeat path-traversal bypasses against uri: whitelists:
+ *   - Strips query string (?...) and fragment (#...)
+ *   - Percent-decodes %XX (rejects %00 NUL bytes)
+ *   - Converts '\' to '/'
+ *   - Collapses '//' and resolves '.' and '..' segments
+ * Returns normalized length, or -1 if malformed/too long (caller MUST NOT whitelist).
+ */
+static int wl_normalize_uri_path(const char *uri, char *out, size_t out_cap) {
+    if (!uri || !out || out_cap < 4) {
+        return -1;
+    }
+
+    /* Extract path portion before '?' or '#' */
+    size_t raw_len = 0;
+    while (uri[raw_len] != '\0' && uri[raw_len] != '?' && uri[raw_len] != '#') {
+        raw_len++;
+    }
+    if (raw_len == 0 || raw_len >= out_cap) {
+        return -1;
+    }
+
+    /* Step 1: Percent-decode into temporary stack buffer */
+    char dec[RASP_WL_MAX_URI_NORM];
+    if (raw_len >= sizeof(dec)) {
+        return -1;
+    }
+    size_t dec_len = 0;
+    for (size_t i = 0; i < raw_len; i++) {
+        char c = uri[i];
+        if (c == '%' && i + 2 < raw_len) {
+            int hi = wl_hex_val(uri[i + 1]);
+            int lo = wl_hex_val(uri[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                unsigned char decoded = (unsigned char)((hi << 4) | lo);
+                if (decoded == 0) {
+                    return -1; /* Reject NUL byte smuggling */
+                }
+                c = (char)decoded;
+                i += 2;
+            }
+        }
+        if (c == '\\') {
+            c = '/';
+        }
+        dec[dec_len++] = c;
+    }
+    dec[dec_len] = '\0';
+
+    /* Step 2: Collapse '//' and resolve '.' and '..' segments */
+    size_t out_len = 0;
+    size_t i = 0;
+    if (dec_len > 0 && dec[0] == '/') {
+        out[out_len++] = '/';
+        i = 1;
+    }
+
+    while (i < dec_len) {
+        while (i < dec_len && dec[i] == '/') {
+            i++;
+        }
+        if (i >= dec_len) {
+            break;
+        }
+        size_t seg_start = i;
+        while (i < dec_len && dec[i] != '/') {
+            i++;
+        }
+        size_t seg_len = i - seg_start;
+
+        if (seg_len == 1 && dec[seg_start] == '.') {
+            continue;
+        }
+        if (seg_len == 2 && dec[seg_start] == '.' && dec[seg_start + 1] == '.') {
+            /* Pop previous path segment */
+            if (out_len > 1 && out[out_len - 1] == '/') {
+                out_len--;
+            }
+            while (out_len > 0 && out[out_len - 1] != '/') {
+                out_len--;
+            }
+            if (out_len == 0 && dec[0] == '/') {
+                out[out_len++] = '/';
+            }
+            continue;
+        }
+
+        if (out_len > 0 && out[out_len - 1] != '/') {
+            if (out_len + 1 >= out_cap) return -1;
+            out[out_len++] = '/';
+        }
+        if (out_len + seg_len >= out_cap) {
+            return -1;
+        }
+        memcpy(out + out_len, dec + seg_start, seg_len);
+        out_len += seg_len;
+    }
+
+    if (out_len == 0) {
+        out[out_len++] = '/';
+    }
+    out[out_len] = '\0';
+    return (int)out_len;
+}
+
 int rasp_whitelist_match_uri(const rasp_whitelist_t *wl, const char *uri, const char *rule_id) {
     if (!wl || wl->count == 0 || !uri) {
         return 0;
     }
-    size_t ulen = strlen(uri);
+
+    char norm[RASP_WL_MAX_URI_NORM];
+    int norm_len = wl_normalize_uri_path(uri, norm, sizeof(norm));
+    if (norm_len <= 0) {
+        return 0;
+    }
+    size_t ulen = (size_t)norm_len;
+
     for (size_t i = 0; i < wl->count; i++) {
         const rasp_wl_entry_t *e = &wl->entries[i];
         if (e->type != RASP_WL_URI) continue;
         if (!rule_matches(e->rule, rule_id)) continue;
-        if (ulen >= e->pattern_len && memcmp(uri, e->pattern, e->pattern_len) == 0) {
+
+        size_t plen = e->pattern_len;
+        /* Ignore trailing '/' in pattern unless pattern is "/" */
+        while (plen > 1 && e->pattern[plen - 1] == '/') {
+            plen--;
+        }
+
+        if (plen == 1 && e->pattern[0] == '/') {
+            if (norm[0] == '/') {
+                return 1;
+            }
+            continue;
+        }
+
+        /* Must match at path segment boundary (exact match or followed by '/') */
+        if (ulen >= plen && memcmp(norm, e->pattern, plen) == 0 &&
+            (ulen == plen || norm[plen] == '/')) {
             return 1;
         }
     }
@@ -240,7 +380,7 @@ int rasp_whitelist_match_sql(const rasp_whitelist_t *wl, const char *sql, size_t
         return 0;
     }
     size_t skip = 0;
-    while (skip < sql_len && (sql[skip] == ' ' || sql[skip] == '\t' || sql[skip] == '\n' || sql[skip] == '\r')) {
+    while (skip < sql_len && wl_is_ws((unsigned char)sql[skip])) {
         skip++;
     }
     const char *s = sql + skip;

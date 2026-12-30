@@ -442,8 +442,7 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
     rasp_detect_sql(
         sql,
         sql_len,
-        RASP_G(inputs).items,
-        RASP_G(inputs).count,
+        &RASP_G(inputs).index,
         &dcfg,
         RASP_G(tok_scratch),
         RASP_TOK_SCRATCH_CAP,

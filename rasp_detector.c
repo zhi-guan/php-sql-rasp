@@ -1,17 +1,18 @@
 #include "rasp_detector.h"
 #include "rasp_tokenizer.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* Rule B patterns look at most this many tokens behind / ahead of the current one */
 #define RASP_RULE_B_CONTEXT       4
-/* Rule A inputs tracked per lexer pass; more inputs simply take more passes */
-#define RASP_RULE_A_BATCH         128
-#define RASP_GRAM_FILTER_BYTES    8192
-#define RASP_GRAM_FILTER_MIN_INPUTS 8
+/*
+ * Bytes Rule A may compare per statement (roughly 0.1 s). Real traffic stays orders of magnitude
+ * below; only input crafted to be self-similar gets near it.
+ */
+#define RASP_RULE_A_WORK          ((size_t)1 << 30)
 /* Distinct executable-comment versions worth simulating before calling the SQL obfuscated */
 #define RASP_MAX_VERSION_PASSES   8
-#define RASP_NOT_FOUND            ((size_t)-1)
 
 static char to_lower_ascii(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
@@ -274,34 +275,228 @@ int rasp_sql_fast_skip(const char *sql, size_t sql_len) {
     return 0;
 }
 
-/* Offset of the first occurrence of needle at or after from, or RASP_NOT_FOUND */
-static size_t find_from(const char *hay, size_t hlen, const char *needle, size_t nlen, size_t from) {
-    if (nlen == 0 || nlen > hlen) {
-        return RASP_NOT_FOUND;
-    }
-    size_t last = hlen - nlen;
-    while (from <= last) {
-        const char *p = (const char *)memchr(hay + from, (unsigned char)needle[0], last - from + 1);
-        if (!p) {
-            return RASP_NOT_FOUND;
-        }
-        from = (size_t)(p - hay);
-        if (p[nlen - 1] == needle[nlen - 1] && memcmp(p, needle, nlen) == 0) {
-            return from;
-        }
-        from++;
-    }
-    return RASP_NOT_FOUND;
+/* ==================== Rule A: input index ==================== */
+
+#define KEY_LEN 8 /* Inputs at least this long are found through their first 8 bytes */
+
+static unsigned int hash3(const char *p) {
+    unsigned int v = ((unsigned int)(unsigned char)p[0] << 16) |
+                     ((unsigned int)(unsigned char)p[1] << 8) |
+                     (unsigned int)(unsigned char)p[2];
+    return (v * 2654435761u) >> 16;
 }
 
-/* ==================== Rule A: input spans vs. token boundaries ==================== */
+static unsigned int hash8(const char *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return (unsigned int)((v * 0x9E3779B97F4A7C15ull) >> 46); /* 18 bits */
+}
+
+static void filter_set(uint8_t *filter, unsigned int h) {
+    filter[h >> 3] |= (uint8_t)(1u << (h & 7u));
+}
+
+static int filter_has(const uint8_t *filter, unsigned int h) {
+    return (filter[h >> 3] >> (h & 7u)) & 1;
+}
+
+static size_t common_prefix(const char *a, const char *b, size_t max) {
+    size_t i = 0;
+    while (i + 8 <= max && memcmp(a + i, b + i, 8) == 0) {
+        i += 8;
+    }
+    while (i < max && a[i] == b[i]) {
+        i++;
+    }
+    return i;
+}
+
+static int cmp_items(const void *pa, const void *pb) {
+    const rasp_input_item_t *a = (const rasp_input_item_t *)pa;
+    const rasp_input_item_t *b = (const rasp_input_item_t *)pb;
+    int c = memcmp(a->val, b->val, a->val_len < b->val_len ? a->val_len : b->val_len);
+    if (c != 0) {
+        return c;
+    }
+    return (a->val_len > b->val_len) - (a->val_len < b->val_len);
+}
+
+static int is_prefix_of(const rasp_input_item_t *p, const rasp_input_item_t *s) {
+    return p->val_len <= s->val_len && memcmp(p->val, s->val, p->val_len) == 0;
+}
+
+size_t rasp_input_index_build(rasp_input_index_t *idx, rasp_input_item_t *items, size_t count) {
+    memset(idx, 0, sizeof(*idx));
+
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (items[i].val && items[i].val_len >= 3) {
+            items[n++] = items[i];
+        }
+    }
+    if (n > 1) {
+        qsort(items, n, sizeof(*items), cmp_items);
+    }
+
+    size_t out = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (out > 0 && cmp_items(&items[out - 1], &items[i]) == 0) {
+            continue;
+        }
+        rasp_input_item_t *it = &items[out];
+        *it = items[i];
+
+        /* Longest other input that is a prefix of this one: an ancestor of the previous entry */
+        size_t p = out;
+        while (p > 0 && !is_prefix_of(&items[p - 1], it)) {
+            p = items[p - 1].parent;
+        }
+        it->parent = p;
+        out++;
+
+        if (it->val_len > idx->max_len) {
+            idx->max_len = it->val_len;
+        }
+        if (it->val_len < KEY_LEN) {
+            filter_set(idx->short_filter, hash3(it->val));
+        } else {
+            filter_set(idx->long_filter, hash8(it->val));
+        }
+    }
+    idx->items = items;
+    idx->count = out;
+    return out;
+}
+
+/* First item in [lo, hi) whose first klen bytes compare >= (or > if after) key */
+static size_t key_bound(const rasp_input_item_t *items, size_t lo, size_t hi, const char *key, size_t klen, int after) {
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const rasp_input_item_t *it = &items[mid];
+        size_t n = it->val_len < klen ? it->val_len : klen;
+        int c = memcmp(it->val, key, n);
+        if (c == 0 && it->val_len < klen) {
+            c = -1;
+        }
+        if (c < 0 || (after && c == 0)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
 
 typedef struct {
-    const rasp_input_item_t *input;
-    size_t                   start;      /* Current occurrence of the input in the SQL */
-    int                      overlapped; /* Tokens this occurrence has touched so far (saturates at 2) */
-    int                      numeric;    /* All of them are numbers or commas */
-} rule_a_span_t;
+    const char               *sql;
+    size_t                    sql_len;
+    const rasp_input_index_t *idx;
+    size_t                   *work; /* Remaining budget, in bytes compared */
+} rule_a_ctx_t;
+
+static int spend(size_t *work, size_t cost) {
+    if (*work < cost) {
+        *work = 0;
+        return 0;
+    }
+    *work -= cost;
+    return 1;
+}
+
+/*
+ * An input that occurs at pos and extends past barrier (includes sql[barrier]), or NULL.
+ * Work is bounded by ctx->work; the caller treats an exhausted budget as a match.
+ */
+static const rasp_input_item_t *find_crossing(const rule_a_ctx_t *ctx, size_t pos, size_t barrier) {
+    const rasp_input_item_t *items = ctx->idx->items;
+    const char *s = ctx->sql + pos;
+    size_t avail  = ctx->sql_len - pos;
+    size_t need   = barrier >= pos ? barrier - pos + 1 : 1;
+
+    if (avail >= KEY_LEN && filter_has(ctx->idx->long_filter, hash8(s))) {
+        size_t lo = key_bound(items, 0, ctx->idx->count, s, KEY_LEN, 0);
+        size_t hi = key_bound(items, lo, ctx->idx->count, s, KEY_LEN, 1);
+        if (!spend(ctx->work, 256)) {
+            return NULL;
+        }
+        if (hi - lo <= 8) {
+            for (size_t i = lo; i < hi; i++) {
+                size_t len = items[i].val_len;
+                /* Compare at the barrier first: long repetitive values differ there */
+                if (len < need || len > avail ||
+                    items[i].val[need - 1] != s[need - 1] ||
+                    (need > 1 && items[i].val[need - 2] != s[need - 2])) {
+                    continue;
+                }
+                size_t l = common_prefix(items[i].val, s, len);
+                if (l == len) {
+                    return &items[i];
+                }
+                if (!spend(ctx->work, l)) {
+                    return NULL;
+                }
+            }
+        } else {
+            /* Greatest input <= s. Every input that is a prefix of s is one of its ancestors. */
+            size_t a = lo, b = hi, best_lcp = 0;
+            while (a < b) {
+                size_t mid = a + (b - a) / 2;
+                size_t len = items[mid].val_len;
+                size_t max = len < avail ? len : avail;
+                size_t l   = common_prefix(items[mid].val, s, max);
+                if (!spend(ctx->work, l + 16)) {
+                    return NULL;
+                }
+                int le = (l == len) ||
+                         (l < max && (unsigned char)items[mid].val[l] < (unsigned char)s[l]);
+                if (le) {
+                    a = mid + 1;
+                    best_lcp = l;
+                } else {
+                    b = mid;
+                }
+            }
+            size_t i = a; /* 1-based, 0 = none, like item.parent */
+            while (i > lo && items[i - 1].val_len > best_lcp) {
+                i = items[i - 1].parent;
+                if (!spend(ctx->work, 16)) {
+                    return NULL;
+                }
+            }
+            if (i > lo && items[i - 1].val_len >= need) {
+                return &items[i - 1];
+            }
+        }
+    }
+
+    if (need < KEY_LEN && avail >= 3 && filter_has(ctx->idx->short_filter, hash3(s))) {
+        size_t len = avail < KEY_LEN - 1 ? avail : KEY_LEN - 1;
+        for (; len >= 3 && len >= need; len--) {
+            size_t i = key_bound(items, 0, ctx->idx->count, s, len, 0);
+            if (i < ctx->idx->count && items[i].val_len == len && memcmp(items[i].val, s, len) == 0) {
+                return &items[i];
+            }
+        }
+        if (!spend(ctx->work, 256)) {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+/* Look for an input starting in [from, to) and reaching past barrier */
+static const rasp_input_item_t *scan_range(const rule_a_ctx_t *ctx, size_t from, size_t to, size_t barrier) {
+    if (barrier + 1 > ctx->idx->max_len && from < barrier + 1 - ctx->idx->max_len) {
+        from = barrier + 1 - ctx->idx->max_len; /* Even the longest input cannot reach from here */
+    }
+    for (size_t pos = from; pos < to; pos++) {
+        const rasp_input_item_t *hit = find_crossing(ctx, pos, barrier);
+        if (hit || *ctx->work == 0) {
+            return hit;
+        }
+    }
+    return NULL;
+}
 
 static int is_numeric_tok(rasp_tok_type_t tt) {
     return tt == RASP_TOK_NUMBER || tt == RASP_TOK_COMMA;
@@ -312,76 +507,6 @@ static int is_comment_tok(rasp_tok_type_t tt) {
            tt == RASP_TOK_COMMENT_INLINE ||
            tt == RASP_TOK_COMMENT_BLOCK ||
            tt == RASP_TOK_COMMENT_UNCLOSED;
-}
-
-/*
- * Move sp to its next occurrence at or after from. prev is the token before the one being
- * processed: it is the only earlier token whose overlap still matters, because the previous
- * occurrence already covered (and cleared) everything before it.
- */
-static void span_advance(rule_a_span_t *sp, const char *sql, size_t sql_len, size_t from, const rasp_token_t *prev) {
-    sp->start      = find_from(sql, sql_len, sp->input->val, sp->input->val_len, from);
-    sp->overlapped = 0;
-    sp->numeric    = 1;
-    if (sp->start != RASP_NOT_FOUND && prev->len > 0 && sp->start < prev->start + prev->len) {
-        sp->overlapped = 1;
-        sp->numeric    = is_numeric_tok(prev->type);
-    }
-}
-
-/* Feed one token to one span. Returns 1 if the input breaks out of a single token. */
-static int span_feed(rule_a_span_t *sp, const char *sql, size_t sql_len, const rasp_token_t *t, const rasp_token_t *prev) {
-    size_t len   = sp->input->val_len;
-    size_t t_end = t->start + t->len;
-
-    while (sp->start != RASP_NOT_FOUND && t_end > sp->start) {
-        size_t end = sp->start + len;
-        size_t next;
-
-        if (t->start >= end) {
-            /* Occurrence ended before this token. Later ones that also do are equally harmless. */
-            next = t->start + 1 > len ? t->start + 1 - len : 0;
-        } else {
-            int overlapped = sp->overlapped + 1;
-            int numeric    = sp->numeric && is_numeric_tok(t->type);
-            if (t->type == RASP_TOK_UNCLOSED_STRING || is_comment_tok(t->type) ||
-                (overlapped >= 2 && !numeric)) {
-                return 1;
-            }
-            if (end > t_end) {
-                sp->overlapped = overlapped > 2 ? 2 : overlapped;
-                sp->numeric    = numeric;
-                return 0; /* Continues into the next token */
-            }
-            /* Fully inside this token: skip straight to the first occurrence that leaves it */
-            next = t_end + 1 - len;
-        }
-        if (next <= sp->start) {
-            next = sp->start + 1;
-        }
-        span_advance(sp, sql, sql_len, next, prev);
-    }
-    return 0;
-}
-
-static unsigned int gram_hash(const char *p) {
-    unsigned int v = ((unsigned int)(unsigned char)p[0] << 16) |
-                     ((unsigned int)(unsigned char)p[1] << 8) |
-                     (unsigned int)(unsigned char)p[2];
-    return (v * 2654435761u) >> 16;
-}
-
-/* Cheap "cannot occur in this SQL" test, so flooding with unrelated inputs costs almost nothing */
-static int gram_filter_may_contain(const uint8_t *filter, const char *val, size_t len) {
-    size_t grams = len - 2;
-    size_t step  = grams > 16 ? grams / 16 : 1;
-    for (size_t i = 0; i < grams; i += step) {
-        unsigned int h = gram_hash(val + i);
-        if (!(filter[h >> 3] & (1u << (h & 7u)))) {
-            return 0;
-        }
-    }
-    return 1;
 }
 
 typedef struct {
@@ -413,89 +538,42 @@ static void lexer_collect_flags(const rasp_lexer_t *lex, lex_flags_t *flags) {
     flags->has_backtick        |= lex->has_backtick;
 }
 
-static const rasp_input_item_t *rule_a_scan_batch(
-    const char *sql,
-    size_t sql_len,
-    rule_a_span_t *spans,
-    size_t span_count,
-    const lex_view_t *view,
-    lex_flags_t *flags
-) {
+/*
+ * Returns an input that occurs in the SQL and is not confined to one harmless token (or to a run of
+ * numbers and commas).
+ *
+ * For every start position there is one barrier, the start of the token an occurrence must not
+ * reach. So each position is examined once, for the longest input only, however many inputs or
+ * occurrences there are.
+ */
+static const rasp_input_item_t *rule_a_scan(const rule_a_ctx_t *ctx, const lex_view_t *view, lex_flags_t *flags) {
     rasp_lexer_t lex;
-    lexer_open(&lex, sql, sql_len, view);
+    lexer_open(&lex, ctx->sql, ctx->sql_len, view);
 
-    rasp_token_t tok;
-    rasp_token_t prev;
-    memset(&prev, 0, sizeof(prev));
+    rasp_token_t t;
+    size_t from = 0, to = 0; /* Start positions still waiting for their barrier */
+    int numeric = 0;
+    const rasp_input_item_t *hit = NULL;
 
-    size_t nearest = 0; /* No live span starts before this offset */
-    while (span_count > 0 && rasp_lexer_next(&lex, &tok)) {
-        if (tok.start + tok.len > nearest) {
-            nearest = RASP_NOT_FOUND;
-            for (size_t i = 0; i < span_count;) {
-                if (span_feed(&spans[i], sql, sql_len, &tok, &prev)) {
-                    return spans[i].input;
-                }
-                if (spans[i].start == RASP_NOT_FOUND) {
-                    spans[i] = spans[--span_count];
-                    continue;
-                }
-                if (spans[i].start < nearest) {
-                    nearest = spans[i].start;
-                }
-                i++;
+    while (!hit && *ctx->work > 0 && rasp_lexer_next(&lex, &t)) {
+        size_t end = t.start + t.len;
+        if (from < to) {
+            if (numeric && is_numeric_tok(t.type)) {
+                to = end;
+                continue;
             }
+            hit  = scan_range(ctx, from, to, t.start);
+            from = to;
         }
-        prev = tok;
+        to = end;
+        if (!hit && (t.type == RASP_TOK_UNCLOSED_STRING || is_comment_tok(t.type))) {
+            hit  = scan_range(ctx, from, to, t.start); /* Merely touching this token is harmful */
+            from = to;
+        }
+        numeric = is_numeric_tok(t.type);
     }
     lexer_collect_flags(&lex, flags);
-    return NULL;
-}
-
-/* Returns the first input that occurs in the SQL and is not confined to one harmless token */
-static const rasp_input_item_t *rule_a_scan(
-    const char *sql,
-    size_t sql_len,
-    const rasp_input_item_t *inputs,
-    size_t input_count,
-    const lex_view_t *view,
-    lex_flags_t *flags
-) {
-    uint8_t filter[RASP_GRAM_FILTER_BYTES];
-    int use_filter = (input_count >= RASP_GRAM_FILTER_MIN_INPUTS);
-    if (use_filter) {
-        memset(filter, 0, sizeof(filter));
-        for (size_t i = 0; i + 3 <= sql_len; i++) {
-            unsigned int h = gram_hash(sql + i);
-            filter[h >> 3] |= (uint8_t)(1u << (h & 7u));
-        }
-    }
-
-    rule_a_span_t spans[RASP_RULE_A_BATCH];
-    size_t span_count = 0;
-
-    for (size_t idx = 0; idx < input_count; idx++) {
-        const rasp_input_item_t *in = &inputs[idx];
-        if (in->val && in->val_len >= 3 && in->val_len <= sql_len &&
-            (!use_filter || gram_filter_may_contain(filter, in->val, in->val_len))) {
-            size_t at = find_from(sql, sql_len, in->val, in->val_len, 0);
-            if (at != RASP_NOT_FOUND) {
-                rule_a_span_t *sp = &spans[span_count++];
-                sp->input      = in;
-                sp->start      = at;
-                sp->overlapped = 0;
-                sp->numeric    = 1;
-            }
-        }
-        if (span_count == RASP_RULE_A_BATCH || (span_count > 0 && idx + 1 == input_count)) {
-            const rasp_input_item_t *hit = rule_a_scan_batch(sql, sql_len, spans, span_count, view, flags);
-            if (hit) {
-                return hit;
-            }
-            span_count = 0;
-        }
-    }
-    return NULL;
+    return hit;
 }
 
 /* ==================== Rule B: high-risk syntax without input correlation ==================== */
@@ -743,20 +821,29 @@ static void rule_b_scan(
 typedef struct {
     const char                 *sql;
     size_t                      sql_len;
-    const rasp_input_item_t    *inputs;
-    size_t                      input_count;
+    const rasp_input_index_t   *inputs;
+    size_t                      rule_a_work;
     const rasp_detect_config_t *cfg;
     rasp_token_t               *tok_scratch;
     size_t                      tok_cap;
 } detect_job_t;
 
 /* One pass under a single interpretation. Returns 1 once a block-level match is recorded in res. */
-static int detect_view(const detect_job_t *job, const lex_view_t *view, rasp_detect_result_t *res, lex_flags_t *flags) {
-    if (job->cfg->rule_a_enabled && job->inputs && job->input_count > 0) {
-        const rasp_input_item_t *hit =
-            rule_a_scan(job->sql, job->sql_len, job->inputs, job->input_count, view, flags);
+static int detect_view(detect_job_t *job, const lex_view_t *view, rasp_detect_result_t *res, lex_flags_t *flags) {
+    if (job->cfg->rule_a_enabled && job->inputs && job->inputs->count > 0) {
+        rule_a_ctx_t ctx;
+        ctx.sql     = job->sql;
+        ctx.sql_len = job->sql_len;
+        ctx.idx     = job->inputs;
+        ctx.work    = &job->rule_a_work;
+        const rasp_input_item_t *hit = rule_a_scan(&ctx, view, flags);
         if (hit) {
             set_result(res, 1, "RASP_SQLI_TOKEN_BREAK", hit);
+            return 1;
+        }
+        if (job->rule_a_work == 0) {
+            /* Giving up quietly would be a bypass */
+            set_result(res, 1, "RASP_INPUT_COMPLEXITY", NULL);
             return 1;
         }
     }
@@ -769,7 +856,7 @@ static int detect_view(const detect_job_t *job, const lex_view_t *view, rasp_det
  * Since the server version is unknown, repeat the scan as an older server would see it, dropping
  * one version at a time.
  */
-static int detect_dialect(const detect_job_t *job, rasp_dialect_t dialect, rasp_detect_result_t *res, lex_flags_t *all_flags) {
+static int detect_dialect(detect_job_t *job, rasp_dialect_t dialect, rasp_detect_result_t *res, lex_flags_t *all_flags) {
     for (int skip_mariadb = 0; skip_mariadb <= 1; skip_mariadb++) {
         lex_view_t view;
         view.dialect           = dialect;
@@ -808,8 +895,7 @@ static int detect_dialect(const detect_job_t *job, rasp_dialect_t dialect, rasp_
 void rasp_detect_sql(
     const char *sql,
     size_t sql_len,
-    const rasp_input_item_t *inputs,
-    size_t input_count,
+    const rasp_input_index_t *inputs,
     const rasp_detect_config_t *cfg,
     rasp_token_t *tok_scratch,
     size_t tok_cap,
@@ -827,7 +913,7 @@ void rasp_detect_sql(
     job.sql         = sql;
     job.sql_len     = sql_len;
     job.inputs      = inputs;
-    job.input_count = input_count;
+    job.rule_a_work = RASP_RULE_A_WORK;
     job.cfg         = cfg;
     job.tok_scratch = tok_scratch;
     job.tok_cap     = tok_cap;

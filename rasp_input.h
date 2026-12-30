@@ -24,6 +24,8 @@ typedef struct {
     size_t                   arena_used;
     struct rasp_spill_chunk *spill;
     size_t                   spill_total;
+    rasp_input_index_t       index;           /* Over items; valid while index_count == count */
+    size_t                   index_count;
     int                      collected;
     int                      incomplete;      /* Some input could not be inspected (size / memory_limit) */
     int64_t                  body_seen;       /* SG(read_post_bytes) at the last body scan */

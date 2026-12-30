@@ -37,6 +37,8 @@ void rasp_input_store_init(rasp_input_store_t *store) {
     store->arena_used     = 0;
     store->spill          = NULL;
     store->spill_total    = 0;
+    store->index.count    = 0;
+    store->index_count    = 0;
     store->collected      = 0;
     store->incomplete     = 0;
     store->body_seen      = 0;
@@ -148,6 +150,7 @@ static void store_add_item(
     it->key     = key_copy ? key_copy : "";
     it->val     = val_copy;
     it->val_len = val_len;
+    it->parent  = 0;
 }
 
 /* ==================== Superglobals ==================== */
@@ -428,5 +431,10 @@ void rasp_input_collect(rasp_input_store_t *store) {
     if (SG(request_info).request_body != NULL && SG(read_post_bytes) > store->body_seen) {
         store->body_seen = SG(read_post_bytes);
         collect_from_body(store, ht_post);
+    }
+
+    if (store->index_count != store->count) {
+        store->count       = rasp_input_index_build(&store->index, store->items, store->count);
+        store->index_count = store->count;
     }
 }

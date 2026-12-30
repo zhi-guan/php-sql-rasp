@@ -117,14 +117,14 @@ flowchart TD
 
 | 热路径模块 | 内存分配策略 | 单 Worker 内存上界 |
 | :--- | :--- | :--- |
-| **入参收集（`rasp_input.c`）** | 固定内联 64 KB Arena + 128 项固定数组（常规请求 **0 次分配**）；超出部分转存到 Zend 请求级内存（`emalloc`），不丢弃入参 | 68 KB 恒定；转存部分 ≤16 MB，且受 `memory_limit` 余量约束，请求结束归零 |
+| **入参收集（`rasp_input.c`）** | 固定内联 64 KB Arena + 128 项固定数组（常规请求 **0 次分配**）；超出部分转存到 Zend 请求级内存（`emalloc`），不丢弃入参 | 约 110 KB 恒定（含入参索引）；转存部分 ≤16 MB，且受 `memory_limit` 余量约束，请求结束归零 |
 | **SQL 词法切分（`rasp_tokenizer.c`）** | 复用 `RASP_G(tok_scratch[4096])` 固定缓冲（**0 次 `malloc`/`realloc`/`free`**） | 96 KB（恒定） |
 | **JSON 解析（`rasp_json.c`）** | 在请求体缓冲内原地解码，字符串长度不限（**0 次 `malloc`/`free`**） | 0 堆内存 |
 | **日志格式化（`rasp_logger.c`）** | 32 KB 栈上定长缓冲 `rasp_fbuf_t`（**0 次 `malloc`/`free`**） | 0 堆内存 |
 | **>4KB 请求体读取** | ≤4KB 走栈缓冲；>4KB 使用 Zend `emalloc`/`efree`，即使中途 `zend_bailout` 也由 Zend MM 强制回收 | ≤8 MB（扫描后立即释放） |
 | **可选白名单（`rasp_whitelist.c`）** | 未配置时占 0 字节；配置后硬限 4096 条，仅文件 `mtime` 变更时重载，`GSHUTDOWN` 全量释放 | 有界 |
 
-由此保证：**无论单个 FPM Worker 连续处理 1 万次还是 1 亿次请求，也不论发生多少次 `zend_bailout()` 403 拦截，扩展自身内存占用严格恒定（约 166 KB），从根源上杜绝请求级内存泄漏。**
+由此保证：**无论单个 FPM Worker 连续处理 1 万次还是 1 亿次请求，也不论发生多少次 `zend_bailout()` 403 拦截，扩展自身内存占用严格恒定（约 210 KB，不含超大请求的请求级临时内存），从根源上杜绝请求级内存泄漏。**
 
 ### 3.5 特殊项目边界：`eventbus`（Hyperf / Swoole 协程）
 `eventbus` 使用独立镜像 `hyperf/hyperf:8.0-alpine-v3.12-swoole`（Alpine `musl` + Swoole 单线程多协程）。由于协程并发会共享 PHP 进程级 Globals，一期 `sql_rasp` 专注覆盖全部 ~50 个 PHP-FPM 子项目；`eventbus` 建议在应用层单独加 Hyperf DB Listener + HTTP Middleware。
@@ -150,6 +150,8 @@ flowchart TD
 - **噪声过滤**：
   - 丢弃长度 `< 3` 的值；
   - 丢弃仅含安全字符 `[a-zA-Z0-9_.\-:@/]` 的纯安全值（无空白、无引号、无分号/括号/注释符）；
+  - 每个请求只构建一次入参索引（排序 + 前缀过滤），之后每条 SQL 只扫描一遍，耗时与入参数量基本无关；
+  - 单条 SQL 的比较量超过 1 GB（约 0.1 秒，仅刻意构造的自相似数据会触及）时，按阻断级 `RASP_INPUT_COMPLEXITY` 处理，不静默放行；
   - 不限制条数与单值长度，避免用填充数据把真正的注入参数挤出检测范围；
   - 请求体超过 8 MB 或内存余量不足、无法完整检查时，每个请求记录一条审计级 `RASP_INPUT_INCOMPLETE` 日志。
 

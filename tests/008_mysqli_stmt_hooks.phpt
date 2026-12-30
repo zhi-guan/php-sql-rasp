@@ -25,15 +25,20 @@ try {
 $log = (string)@file_get_contents('/tmp/sql_rasp_phpt_008.log');
 echo "logged_stmt_ctor=" . (strpos($log, '"driver":"mysqli_stmt::__construct"') !== false ? "yes" : "no") . "\n";
 
-// 2. Verify mysqli_stmt::prepare and mysqli_stmt_prepare hooks are installed via extension info
-ob_start();
-phpinfo(INFO_MODULES);
-$info = ob_get_clean();
-// Active DB Hooks >= 14 (PDO 3 + mysqli OOP 4+ + mysqli proc 4+ + mysqli_stmt 3)
-if (preg_match('/Active DB Hooks\s*=>\s*(\d+)/', $info, $matches)) {
-    echo "hooks_ge_14=" . ((int)$matches[1] >= 14 ? "yes" : "no") . "\n";
-} else {
-    echo "hooks_ge_14=no\n";
+// 2. Both prepare entry points. No server needed: the hook must fire before the original handler,
+//    so an unconnected statement object is enough.
+class UnconnectedStmt extends mysqli_stmt {
+    public function __construct() {}
+}
+$stmt = new UnconnectedStmt();
+foreach (['method' => function ($sql) use ($stmt) { return $stmt->prepare($sql); },
+          'function' => function ($sql) use ($stmt) { return mysqli_stmt_prepare($stmt, $sql); }] as $name => $call) {
+    try {
+        $call("SELECT 1; DROP TABLE users");
+        echo "FAIL_{$name}_NOT_BLOCKED\n";
+    } catch (RuntimeException $e) {
+        echo "stmt_prepare_$name=" . ($e->getCode() === 403 ? "yes" : "no") . "\n";
+    }
 }
 
 @unlink('/tmp/sql_rasp_phpt_008.log');
@@ -41,4 +46,5 @@ if (preg_match('/Active DB Hooks\s*=>\s*(\d+)/', $info, $matches)) {
 --EXPECT--
 stmt_ctor_blocked=yes
 logged_stmt_ctor=yes
-hooks_ge_14=yes
+stmt_prepare_method=yes
+stmt_prepare_function=yes

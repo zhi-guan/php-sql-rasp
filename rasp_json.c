@@ -7,7 +7,6 @@
 #define RASP_JSON_MAX_DEPTH     1024
 #define RASP_JSON_KEY_STACK_CAP 32
 #define RASP_JSON_KEY_BUF_LEN   128
-#define RASP_JSON_VAL_BUF_LEN   4096
 
 void rasp_fbuf_init(rasp_fbuf_t *buf, char *storage, size_t cap) {
     buf->data      = storage;
@@ -49,6 +48,37 @@ void rasp_fbuf_append_char(rasp_fbuf_t *buf, char c) {
     rasp_fbuf_append(buf, &c, 1);
 }
 
+/* Length of the valid UTF-8 sequence at s (RFC 3629), or 0 if the bytes are not valid UTF-8 */
+static size_t utf8_seq_len(const unsigned char *s, size_t avail) {
+    unsigned char c = s[0];
+    size_t n;
+    unsigned char lo = 0x80, hi = 0xBF; /* Allowed range of the second byte */
+
+    if (c < 0x80) return 1;
+    if (c >= 0xC2 && c <= 0xDF) {
+        n = 2;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+        n = 3;
+        if (c == 0xE0) lo = 0xA0;
+        if (c == 0xED) hi = 0x9F;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+        n = 4;
+        if (c == 0xF0) lo = 0x90;
+        if (c == 0xF4) hi = 0x8F;
+    } else {
+        return 0;
+    }
+    if (avail < n || s[1] < lo || s[1] > hi) {
+        return 0;
+    }
+    for (size_t i = 2; i < n; i++) {
+        if ((s[i] & 0xC0) != 0x80) {
+            return 0;
+        }
+    }
+    return n;
+}
+
 void rasp_fbuf_append_json_escaped_bounded(rasp_fbuf_t *buf, const char *s, size_t len, size_t max_escaped_bytes) {
     rasp_fbuf_append_char(buf, '"');
     size_t written = 0;
@@ -73,19 +103,15 @@ void rasp_fbuf_append_json_escaped_bounded(rasp_fbuf_t *buf, const char *s, size
                     seq  = esc;
                     slen = 6;
                 } else {
-                    /* Avoid splitting a multi-byte UTF-8 sequence when near the budget limit */
-                    size_t utf8_len = 1;
-                    if ((c & 0xE0) == 0xC0) utf8_len = 2;
-                    else if ((c & 0xF0) == 0xE0) utf8_len = 3;
-                    else if ((c & 0xF8) == 0xF0) utf8_len = 4;
-
-                    if (utf8_len > 1 && i + utf8_len <= len) {
+                    /* Copy whole valid sequences only; a stray lead byte must not swallow a quote or newline */
+                    size_t n = utf8_seq_len((const unsigned char *)s + i, len - i);
+                    if (n > 0) {
                         seq  = s + i;
-                        slen = utf8_len;
-                        i   += utf8_len - 1;
+                        slen = n;
+                        i   += n - 1;
                     } else {
-                        seq  = s + i;
-                        slen = 1;
+                        seq  = "\\ufffd";
+                        slen = 6;
                     }
                 }
                 break;
@@ -108,7 +134,7 @@ void rasp_fbuf_append_json_escaped(rasp_fbuf_t *buf, const char *s, size_t len) 
 /* ==================== Zero-Alloc Iterative JSON String Extractor ==================== */
 
 typedef struct {
-    const char       *src;
+    char             *src; /* Mutable: strings are decoded in place */
     size_t            len;
     size_t            pos;
     rasp_json_leaf_cb leaf_cb;
@@ -120,8 +146,6 @@ typedef struct {
     /* Key stack for the first 32 levels; deeper levels reuse the top slot */
     char              key_stack[RASP_JSON_KEY_STACK_CAP][RASP_JSON_KEY_BUF_LEN];
     size_t            key_len_stack[RASP_JSON_KEY_STACK_CAP];
-    /* Value scratch buffer (also used for long keys > 127 bytes so key_cb sees full key) */
-    char              val_storage[RASP_JSON_VAL_BUF_LEN + 1];
 } json_parser_t;
 
 static void jp_set_container(json_parser_t *p, int depth, int is_obj) {
@@ -170,112 +194,109 @@ static int jp_parse_hex4(const char *s, unsigned int *out_cp) {
     return 0;
 }
 
-static void jp_append_utf8(rasp_fbuf_t *out, unsigned int cp) {
+static size_t jp_put_utf8(char *u, unsigned int cp) {
     if (cp < 0x80u) {
-        rasp_fbuf_append_char(out, (char)cp);
-    } else if (cp < 0x800u) {
-        char u[2];
+        u[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800u) {
         u[0] = (char)(0xC0u | (cp >> 6));
         u[1] = (char)(0x80u | (cp & 0x3Fu));
-        rasp_fbuf_append(out, u, 2);
-    } else if (cp < 0x10000u) {
-        char u[3];
+        return 2;
+    }
+    if (cp < 0x10000u) {
         u[0] = (char)(0xE0u | (cp >> 12));
         u[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
         u[2] = (char)(0x80u | (cp & 0x3Fu));
-        rasp_fbuf_append(out, u, 3);
-    } else if (cp <= 0x10FFFFu) {
-        char u[4];
-        u[0] = (char)(0xF0u | (cp >> 18));
-        u[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-        u[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        u[3] = (char)(0x80u | (cp & 0x3Fu));
-        rasp_fbuf_append(out, u, 4);
+        return 3;
     }
+    u[0] = (char)(0xF0u | (cp >> 18));
+    u[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    u[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    u[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
 }
 
-static int jp_parse_string(json_parser_t *p, rasp_fbuf_t *out) {
+/*
+ * Decode the string at the cursor in place. Every escape is at least as long as the bytes it
+ * decodes to, so the output never overtakes the input and strings of any length are supported.
+ */
+static int jp_parse_string(json_parser_t *p, char **out_str, size_t *out_len) {
     if (p->pos >= p->len || p->src[p->pos] != '"') {
         return -1;
     }
     p->pos++; /* skip opening quote */
+    char *start = p->src + p->pos;
+    char *w = start;
+
     while (p->pos < p->len) {
         char c = p->src[p->pos++];
         if (c == '"') {
+            *w = '\0'; /* At most overwrites the closing quote */
+            *out_str = start;
+            *out_len = (size_t)(w - start);
             return 0;
         }
-        if (c == '\\') {
-            if (p->pos >= p->len) {
-                return -1;
-            }
-            char esc = p->src[p->pos++];
-            char decoded = esc;
-            switch (esc) {
-                case '"':  decoded = '"';  break;
-                case '\\': decoded = '\\'; break;
-                case '/':  decoded = '/';  break;
-                case 'b':  decoded = '\b'; break;
-                case 'f':  decoded = '\f'; break;
-                case 'n':  decoded = '\n'; break;
-                case 'r':  decoded = '\r'; break;
-                case 't':  decoded = '\t'; break;
-                case 'u': {
-                    if (p->pos + 4 > p->len) {
-                        return -1;
-                    }
-                    unsigned int cp = 0;
-                    if (jp_parse_hex4(p->src + p->pos, &cp) != 0) {
-                        return -1;
-                    }
-                    p->pos += 4;
-
-                    /* Handle UTF-16 surrogate pairs (e.g. emoji \uD83D\uDE00 -> 4-byte UTF-8) */
-                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                        if (p->pos + 6 <= p->len &&
-                            p->src[p->pos] == '\\' && p->src[p->pos + 1] == 'u') {
-                            unsigned int cp2 = 0;
-                            if (jp_parse_hex4(p->src + p->pos + 2, &cp2) == 0 &&
-                                cp2 >= 0xDC00u && cp2 <= 0xDFFFu) {
-                                p->pos += 6;
-                                unsigned int full_cp = 0x10000u + (((cp - 0xD800u) << 10) | (cp2 - 0xDC00u));
-                                jp_append_utf8(out, full_cp);
-                                continue;
-                            }
-                        }
-                        /* Unpaired high surrogate: emit UTF-8 replacement char U+FFFD */
-                        jp_append_utf8(out, 0xFFFDu);
-                        continue;
-                    }
-                    if (cp >= 0xDC00u && cp <= 0xDFFFu) {
-                        jp_append_utf8(out, 0xFFFDu);
-                        continue;
-                    }
-
-                    jp_append_utf8(out, cp);
-                    continue;
+        if (c != '\\') {
+            *w++ = c;
+            continue;
+        }
+        if (p->pos >= p->len) {
+            return -1;
+        }
+        char esc = p->src[p->pos++];
+        switch (esc) {
+            case 'b': *w++ = '\b'; break;
+            case 'f': *w++ = '\f'; break;
+            case 'n': *w++ = '\n'; break;
+            case 'r': *w++ = '\r'; break;
+            case 't': *w++ = '\t'; break;
+            case 'u': {
+                unsigned int cp = 0;
+                if (p->pos + 4 > p->len || jp_parse_hex4(p->src + p->pos, &cp) != 0) {
+                    return -1;
                 }
-                default:
-                    decoded = esc;
-                    break;
+                p->pos += 4;
+                if (cp >= 0xD800u && cp <= 0xDFFFu) {
+                    unsigned int lo = 0;
+                    if (cp <= 0xDBFFu && p->pos + 6 <= p->len &&
+                        p->src[p->pos] == '\\' && p->src[p->pos + 1] == 'u' &&
+                        jp_parse_hex4(p->src + p->pos + 2, &lo) == 0 &&
+                        lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        p->pos += 6;
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    } else {
+                        cp = 0xFFFDu; /* Unpaired surrogate */
+                    }
+                }
+                w += jp_put_utf8(w, cp);
+                break;
             }
-            rasp_fbuf_append_char(out, decoded);
-        } else {
-            rasp_fbuf_append_char(out, c);
+            default: *w++ = esc; break; /* \" \\ \/ */
         }
     }
     return -1;
 }
 
+/* true / false / null or a number. Anything else is not JSON (json_decode() rejects it as well). */
 static int jp_parse_primitive(json_parser_t *p) {
-    size_t start = p->pos;
-    while (p->pos < p->len) {
-        char c = p->src[p->pos];
-        if (c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            break;
-        }
-        p->pos++;
+    const char *s = p->src + p->pos;
+    size_t avail  = p->len - p->pos;
+    if ((avail >= 4 && (memcmp(s, "true", 4) == 0 || memcmp(s, "null", 4) == 0))) {
+        p->pos += 4;
+        return 0;
     }
-    return (p->pos > start) ? 0 : -1;
+    if (avail >= 5 && memcmp(s, "false", 5) == 0) {
+        p->pos += 5;
+        return 0;
+    }
+    size_t n = 0;
+    while (n < avail && ((s[n] >= '0' && s[n] <= '9') || s[n] == '-' || s[n] == '+' ||
+                         s[n] == '.' || s[n] == 'e' || s[n] == 'E')) {
+        n++;
+    }
+    p->pos += n;
+    return n > 0 ? 0 : -1;
 }
 
 typedef enum {
@@ -287,15 +308,15 @@ typedef enum {
     JS_EXPECT_AFTER_VALUE
 } jp_state_t;
 
-void rasp_json_extract_all(
-    const char *json,
+int rasp_json_extract_all(
+    char *json,
     size_t len,
     rasp_json_leaf_cb leaf_cb,
     rasp_json_leaf_cb key_cb,
     void *ctx
 ) {
     if (!json || len == 0 || (!leaf_cb && !key_cb)) {
-        return;
+        return 0;
     }
 
     json_parser_t p;
@@ -332,9 +353,9 @@ void rasp_json_extract_all(
             if (c != '"') {
                 break; /* syntax error */
             }
-            rasp_fbuf_t key_full;
-            rasp_fbuf_init(&key_full, p.val_storage, sizeof(p.val_storage));
-            if (jp_parse_string(&p, &key_full) != 0) {
+            char *full_key = NULL;
+            size_t full_len = 0;
+            if (jp_parse_string(&p, &full_key, &full_len) != 0) {
                 break;
             }
 
@@ -343,17 +364,17 @@ void rasp_json_extract_all(
             if (kslot >= RASP_JSON_KEY_STACK_CAP) {
                 kslot = RASP_JSON_KEY_STACK_CAP - 1;
             }
-            size_t copy_len = key_full.len;
+            size_t copy_len = full_len;
             if (copy_len >= RASP_JSON_KEY_BUF_LEN) {
                 copy_len = RASP_JSON_KEY_BUF_LEN - 1;
             }
-            memcpy(p.key_stack[kslot], key_full.data, copy_len);
+            memcpy(p.key_stack[kslot], full_key, copy_len);
             p.key_stack[kslot][copy_len] = '\0';
             p.key_len_stack[kslot] = copy_len;
 
             /* Notify key_cb with full decoded key (detects SQLi in JSON object keys) */
-            if (!key_full.truncated && key_full.len > 0 && p.key_cb) {
-                if (p.key_cb(p.key_stack[kslot], copy_len, key_full.data, key_full.len, p.ctx) != 0) {
+            if (full_len > 0 && p.key_cb) {
+                if (p.key_cb(p.key_stack[kslot], copy_len, full_key, full_len, p.ctx) != 0) {
                     p.stop = 1;
                     break;
                 }
@@ -413,12 +434,12 @@ void rasp_json_extract_all(
                 continue;
             }
             if (c == '"') {
-                rasp_fbuf_t val;
-                rasp_fbuf_init(&val, p.val_storage, sizeof(p.val_storage));
-                if (jp_parse_string(&p, &val) != 0) {
+                char *val = NULL;
+                size_t val_len = 0;
+                if (jp_parse_string(&p, &val, &val_len) != 0) {
                     break;
                 }
-                if (!val.truncated && val.len > 0 && p.leaf_cb) {
+                if (val_len > 0 && p.leaf_cb) {
                     const char *ck = "";
                     size_t ck_len = 0;
                     if (depth > 0) {
@@ -426,7 +447,7 @@ void rasp_json_extract_all(
                         ck = p.key_stack[kslot];
                         ck_len = p.key_len_stack[kslot];
                     }
-                    if (p.leaf_cb(ck, ck_len, val.data, val.len, p.ctx) != 0) {
+                    if (p.leaf_cb(ck, ck_len, val, val_len, p.ctx) != 0) {
                         p.stop = 1;
                         break;
                     }
@@ -466,8 +487,11 @@ void rasp_json_extract_all(
             break; /* syntax error */
         }
     }
+
+    /* Complete only if one whole value was read and nothing but whitespace follows */
+    return !p.stop && state == JS_EXPECT_AFTER_VALUE && depth == 0 && p.pos >= p.len;
 }
 
-void rasp_json_extract_strings(const char *json, size_t len, rasp_json_leaf_cb cb, void *ctx) {
-    rasp_json_extract_all(json, len, cb, NULL, ctx);
+int rasp_json_extract_strings(char *json, size_t len, rasp_json_leaf_cb cb, void *ctx) {
+    return rasp_json_extract_all(json, len, cb, NULL, ctx);
 }

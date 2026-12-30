@@ -163,8 +163,6 @@ PHP_INI_BEGIN()
     STD_PHP_INI_ENTRY("sql_rasp.block_action", "abort", PHP_INI_SYSTEM, OnUpdateRaspBlockAction, block_action_str, zend_sql_rasp_globals, sql_rasp_globals)
     STD_PHP_INI_ENTRY("sql_rasp.block_http_code", "403", PHP_INI_SYSTEM, OnUpdateLong, block_http_code, zend_sql_rasp_globals, sql_rasp_globals)
     STD_PHP_INI_ENTRY("sql_rasp.block_response_body", "{\"code\":403,\"msg\":\"Forbidden: illegal SQL detected\"}", PHP_INI_SYSTEM, OnUpdateString, block_response_body, zend_sql_rasp_globals, sql_rasp_globals)
-    STD_PHP_INI_ENTRY("sql_rasp.max_sql_len", "65536", PHP_INI_SYSTEM, OnUpdateLong, max_sql_len, zend_sql_rasp_globals, sql_rasp_globals)
-    STD_PHP_INI_ENTRY("sql_rasp.max_input_items", "128", PHP_INI_SYSTEM, OnUpdateLong, max_input_items, zend_sql_rasp_globals, sql_rasp_globals)
     STD_PHP_INI_ENTRY("sql_rasp.whitelist_reload_interval", "30", PHP_INI_SYSTEM, OnUpdateLong, whitelist_reload_interval, zend_sql_rasp_globals, sql_rasp_globals)
     STD_PHP_INI_BOOLEAN("sql_rasp.rule_a_enabled", "1", PHP_INI_SYSTEM, OnUpdateBool, rule_a_enabled, zend_sql_rasp_globals, sql_rasp_globals)
     STD_PHP_INI_ENTRY("sql_rasp.rule_b_block_rules", "SQLI_STACKED_QUERY,SQLI_DANGEROUS_FUNC,SQLI_FILE_IO", PHP_INI_SYSTEM, OnUpdateRaspRuleBBlock, rule_b_block_rules_str, zend_sql_rasp_globals, sql_rasp_globals)
@@ -200,54 +198,28 @@ static rasp_dialect_t rasp_resolve_pdo_dialect(zval *this_ptr) {
         return RASP_DIALECT_AUTO;
     }
 
-    zend_class_entry *ce = Z_OBJCE_P(this_ptr);
-    if (ce && ce->name) {
-        if (rasp_str_eq_ci(ZSTR_VAL(ce->name), "pdo\\mysql")) {
-            return RASP_DIALECT_MYSQL;
-        }
-        if (rasp_str_eq_ci(ZSTR_VAL(ce->name), "pdo\\pgsql")) {
-            return RASP_DIALECT_PGSQL;
-        }
-        if (rasp_str_eq_ci(ZSTR_VAL(ce->name), "pdo\\sqlite")) {
-            return RASP_DIALECT_STANDARD;
-        }
-    }
-
-    uint32_t handle = Z_OBJ_HANDLE_P(this_ptr);
-    size_t idx = handle % RASP_PDO_CACHE_CAP;
-    if (RASP_G(pdo_cache)[idx].valid && RASP_G(pdo_cache)[idx].obj_handle == handle) {
-        return RASP_G(pdo_cache)[idx].dialect;
-    }
-
+    /*
+     * Not cached: the only cheap key is the object handle, which PHP reuses as soon as a PDO object
+     * is freed, so a later PostgreSQL connection could inherit MySQL rules.
+     */
     rasp_dialect_t dialect = RASP_DIALECT_AUTO;
-    zend_object *prev_exc = EG(exception);
-
-    zval fn_name, arg, retval;
-    ZVAL_STRINGL(&fn_name, "getAttribute", sizeof("getAttribute") - 1);
-    ZVAL_LONG(&arg, 16); /* PDO::ATTR_DRIVER_NAME == 16 across PHP 5.1 ~ 8.5 */
-    ZVAL_UNDEF(&retval);
-
-    if (call_user_function(NULL, this_ptr, &fn_name, &retval, 1, &arg) == SUCCESS) {
-        if (Z_TYPE(retval) == IS_STRING) {
-            if (rasp_str_eq_ci(Z_STRVAL(retval), "mysql")) {
+    int had_exception = (EG(exception) != NULL);
+    zval name;
+    if (rasp_pdo_driver_name(this_ptr, &name) == SUCCESS) {
+        if (Z_TYPE(name) == IS_STRING) {
+            if (rasp_str_eq_ci(Z_STRVAL(name), "mysql")) {
                 dialect = RASP_DIALECT_MYSQL;
-            } else if (rasp_str_eq_ci(Z_STRVAL(retval), "pgsql")) {
+            } else if (rasp_str_eq_ci(Z_STRVAL(name), "pgsql")) {
                 dialect = RASP_DIALECT_PGSQL;
-            } else if (rasp_str_eq_ci(Z_STRVAL(retval), "sqlite")) {
+            } else if (rasp_str_eq_ci(Z_STRVAL(name), "sqlite")) {
                 dialect = RASP_DIALECT_STANDARD;
             }
         }
-        zval_ptr_dtor(&retval);
+        zval_ptr_dtor(&name);
     }
-    zval_ptr_dtor(&fn_name);
-
-    if (!prev_exc && EG(exception)) {
+    if (!had_exception && EG(exception)) {
         zend_clear_exception();
     }
-
-    RASP_G(pdo_cache)[idx].obj_handle = handle;
-    RASP_G(pdo_cache)[idx].dialect    = dialect;
-    RASP_G(pdo_cache)[idx].valid      = 1;
     return dialect;
 }
 
@@ -450,10 +422,9 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
         return;
     }
 
-    /* Lazily collect external inputs once per request if Rule A is enabled */
+    /* Lazily collect external inputs if Rule A is enabled */
     if (RASP_G(rule_a_enabled)) {
-        size_t max_items = RASP_G(max_input_items) > 0 ? (size_t)RASP_G(max_input_items) : 128;
-        rasp_input_collect_once(&RASP_G(inputs), max_items);
+        rasp_input_collect(&RASP_G(inputs));
     }
 
     rasp_dialect_t dialect = slot->dialect;
@@ -465,7 +436,6 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
     dcfg.rule_a_enabled    = RASP_G(rule_a_enabled) ? 1 : 0;
     dcfg.rule_b_block_mask = RASP_G(rule_b_block_mask);
     dcfg.rule_b_audit_mask = RASP_G(rule_b_audit_mask);
-    dcfg.max_sql_len       = RASP_G(max_sql_len) > 0 ? (size_t)RASP_G(max_sql_len) : 65536;
     dcfg.dialect           = dialect;
 
     rasp_detect_result_t dres;
@@ -480,18 +450,11 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
         &dres
     );
 
-    /*
-     * Overflow Rule A fallback: if an attacker flooded > max_input_items suspicious parameters,
-     * stream-scan remaining live inputs whenever no block-level match has occurred yet.
-     */
-    if (dcfg.rule_a_enabled && RASP_G(inputs).truncated && (!dres.matched || !dres.is_block_level)) {
-        const rasp_input_item_t *ov_hit = rasp_input_scan_overflow(&RASP_G(inputs), sql, sql_len, &dcfg);
-        if (ov_hit) {
-            dres.matched        = 1;
-            dres.is_block_level = 1;
-            dres.rule_id        = "RASP_SQLI_TOKEN_BREAK";
-            dres.matched_input  = ov_hit;
-        }
+    /* Never skip input silently: leave a trace when part of the request could not be inspected */
+    if (!dres.matched && RASP_G(inputs).incomplete && !RASP_G(incomplete_reported)) {
+        RASP_G(incomplete_reported) = 1;
+        dres.matched = 1;
+        dres.rule_id = "RASP_INPUT_INCOMPLETE";
     }
 
     if (!dres.matched) {
@@ -525,13 +488,15 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
     int should_block = (RASP_G(mode) == RASP_MODE_BLOCK && dres.is_block_level);
 
     /* Rate-limited structured JSON logging */
-    const char *top_frame = (frame_count > 0) ? frame_ptrs[0] : (uri ? uri : "unknown");
+    unsigned long suppressed = 0;
     if (rasp_ratelimiter_allow(
             &RASP_G(ratelimiter),
-            top_frame,
+            frame_ptrs,
+            frame_count,
             dres.rule_id,
             RASP_G(log_rate_limit_per_min),
-            time(NULL))) {
+            time(NULL),
+            &suppressed)) {
         rasp_log_event_t ev;
         memset(&ev, 0, sizeof(ev));
         ev.service_name  = RASP_G(service_name);
@@ -550,6 +515,7 @@ static void rasp_dispatch_hook(size_t slot_idx, INTERNAL_FUNCTION_PARAMETERS) {
         ev.sql_len       = sql_len;
         ev.stack_frames  = frame_ptrs;
         ev.stack_count   = frame_count;
+        ev.suppressed    = suppressed;
 
         rasp_log_emit(RASP_G(log_path), &ev);
     }
@@ -705,8 +671,6 @@ static PHP_GINIT_FUNCTION(sql_rasp) {
     sql_rasp_globals->mode                      = RASP_MODE_AUDIT;
     sql_rasp_globals->block_action              = RASP_ACTION_ABORT;
     sql_rasp_globals->block_http_code           = 403;
-    sql_rasp_globals->max_sql_len               = 65536;
-    sql_rasp_globals->max_input_items           = 128;
     sql_rasp_globals->rule_a_enabled            = 1;
     sql_rasp_globals->rule_b_block_mask         = RASP_RULE_B_DEFAULT_BLOCK;
     sql_rasp_globals->rule_b_audit_mask         = RASP_RULE_B_DEFAULT_AUDIT;
@@ -719,7 +683,6 @@ static PHP_GINIT_FUNCTION(sql_rasp) {
 }
 
 static PHP_GSHUTDOWN_FUNCTION(sql_rasp) {
-    rasp_input_store_reset(&sql_rasp_globals->inputs);
     rasp_whitelist_free(&sql_rasp_globals->whitelist);
 }
 
@@ -744,8 +707,12 @@ static PHP_RINIT_FUNCTION(sql_rasp) {
     ZEND_TSRMLS_CACHE_UPDATE();
 #endif
     RASP_G(in_hook) = 0;
-    rasp_input_store_reset(&RASP_G(inputs));
-    memset(RASP_G(pdo_cache), 0, sizeof(RASP_G(pdo_cache)));
+    RASP_G(incomplete_reported) = 0;
+    /*
+     * init, not reset: SQL may run after our RSHUTDOWN (e.g. a database session handler), and any
+     * request memory it spilled into was freed together with that request.
+     */
+    rasp_input_store_init(&RASP_G(inputs));
     return SUCCESS;
 }
 
@@ -754,7 +721,6 @@ static PHP_RSHUTDOWN_FUNCTION(sql_rasp) {
     (void)module_number;
     RASP_G(in_hook) = 0;
     rasp_input_store_reset(&RASP_G(inputs));
-    memset(RASP_G(pdo_cache), 0, sizeof(RASP_G(pdo_cache)));
     return SUCCESS;
 }
 

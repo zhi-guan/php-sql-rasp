@@ -34,18 +34,15 @@ void rasp_token_list_attach(rasp_token_list_t *list, rasp_token_t *storage, size
 }
 
 void rasp_lexer_init(rasp_lexer_t *lex, const char *sql, size_t sql_len, rasp_dialect_t dialect) {
-    lex->sql                      = sql;
-    lex->sql_len                  = sql ? sql_len : 0;
-    lex->pos                      = 0;
-    lex->dialect                  = dialect;
-    lex->in_inline_comment        = 0;
-    lex->has_backslash_quote      = 0;
-    lex->has_nested_block_comment = 0;
-    lex->has_backtick             = 0;
+    memset(lex, 0, sizeof(*lex));
+    lex->sql               = sql;
+    lex->sql_len           = sql ? sql_len : 0;
+    lex->dialect           = dialect;
+    lex->skip_version_from = RASP_NO_VERSION_SKIP;
 }
 
 /* Try parsing PostgreSQL dollar-quoted string $tag$...$tag$ starting at pos. */
-static int try_pg_dollar_quote(const char *sql, size_t limit, size_t pos, size_t *out_end, int *closed, int *budget_hit) {
+static int try_pg_dollar_quote(const char *sql, size_t limit, size_t pos, size_t *out_end, int *closed) {
     if (pos + 1 >= limit || sql[pos] != '$') {
         return 0;
     }
@@ -65,16 +62,14 @@ static int try_pg_dollar_quote(const char *sql, size_t limit, size_t pos, size_t
     size_t cur = j + 1;
     while (cur + tag_len <= limit) {
         if (sql[cur] == '$' && memcmp(sql + cur, tag, tag_len) == 0) {
-            *out_end    = cur + tag_len;
-            *closed     = 1;
-            *budget_hit = 0;
+            *out_end = cur + tag_len;
+            *closed  = 1;
             return 1;
         }
         cur++;
     }
-    *out_end    = limit;
-    *closed     = 0;
-    *budget_hit = 1;
+    *out_end = limit;
+    *closed  = 0;
     return 1;
 }
 
@@ -85,6 +80,7 @@ static void scan_quoted_string(
     size_t quote_pos,
     char quote,
     int allow_backslash,
+    rasp_tok_type_t closed_type,
     rasp_token_t *out_tok
 ) {
     const char *sql = lex->sql;
@@ -96,7 +92,7 @@ static void scan_quoted_string(
         if (allow_backslash && ch == '\\') {
             if (i + 1 < limit) {
                 if (sql[i + 1] == quote) {
-                    lex->has_backslash_quote = 1;
+                    lex->pg_ambiguous = 1;
                 }
                 i += 2;
                 continue;
@@ -116,21 +112,19 @@ static void scan_quoted_string(
         i++;
     }
 
-    /* If we stopped only because limit < sql_len, treat as normal string (do not FP as unclosed) */
-    int hit_budget = (!closed && limit < lex->sql_len);
-    out_tok->type  = (closed || hit_budget) ? RASP_TOK_STRING : RASP_TOK_UNCLOSED_STRING;
+    out_tok->type  = closed ? closed_type : RASP_TOK_UNCLOSED_STRING;
     out_tok->start = start;
     out_tok->len   = i - start;
     lex->pos       = i;
 }
 
-int rasp_lexer_next_bounded(rasp_lexer_t *lex, size_t max_tok_end, rasp_token_t *out_tok) {
+int rasp_lexer_next(rasp_lexer_t *lex, rasp_token_t *out_tok) {
     if (!lex || !lex->sql || !out_tok) {
         return 0;
     }
 
     const char *sql = lex->sql;
-    size_t limit = (max_tok_end < lex->sql_len) ? max_tok_end : lex->sql_len;
+    size_t limit = lex->sql_len;
     size_t i = lex->pos;
 
     while (i < limit && is_ws((unsigned char)sql[i])) {
@@ -197,23 +191,33 @@ int rasp_lexer_next_bounded(rasp_lexer_t *lex, size_t max_tok_end, rasp_token_t 
         return 1;
     }
 
-    /* Single-line comment: '--' */
+    /*
+     * Single-line comment: '--'.
+     * MySQL only starts a comment when '--' is followed by whitespace, a control character or EOF,
+     * so "1--+sleep(5)" is executable there. PostgreSQL and SQLite accept a bare '--'.
+     */
     if (c == '-' && i + 1 < limit && sql[i + 1] == '-') {
-        int is_comment = 0;
-        if (lex->dialect == RASP_DIALECT_PGSQL || lex->dialect == RASP_DIALECT_STANDARD) {
-            is_comment = 1;
-        } else if (i + 2 >= limit) {
-            is_comment = 1;
-        } else {
-            unsigned char n = (unsigned char)sql[i + 2];
-            if (is_ws(n) || n == '-' || n == '+' || n == '/') {
-                is_comment = 1;
+        int is_comment = 1;
+        if (lex->dialect == RASP_DIALECT_MYSQL || lex->dialect == RASP_DIALECT_AUTO) {
+            if (i + 2 < limit) {
+                unsigned char n = (unsigned char)sql[i + 2];
+                is_comment = (n <= 0x20 || n == 0x7f);
+            }
+            if (!is_comment) {
+                lex->pg_ambiguous = 1;
             }
         }
         if (is_comment) {
             size_t start = i;
             i += 2;
             while (i < limit && sql[i] != '\n') {
+                if (sql[i] == '\r') {
+                    /* PostgreSQL also ends a line comment at a bare CR */
+                    if (lex->dialect == RASP_DIALECT_PGSQL) {
+                        break;
+                    }
+                    lex->pg_ambiguous = 1;
+                }
                 i++;
             }
             out_tok->type  = RASP_TOK_COMMENT_LINE;
@@ -224,37 +228,67 @@ int rasp_lexer_next_bounded(rasp_lexer_t *lex, size_t max_tok_end, rasp_token_t 
         }
     }
 
-    /* Block comment or MySQL executable inline comment */
+    /* Block comment or MySQL / MariaDB executable comment */
     if (c == '/' && i + 1 < limit && sql[i + 1] == '*') {
         size_t start = i;
-        int is_inline = (i + 2 < limit && sql[i + 2] == '!' &&
-                         lex->dialect != RASP_DIALECT_PGSQL &&
-                         lex->dialect != RASP_DIALECT_STANDARD);
-        if (is_inline) {
-            /*
-             * MySQL executes SQL inside slash-star-bang [version] ... star-slash!
-             * Emit only the opening marker as RASP_TOK_COMMENT_INLINE and keep lexing
-             * the interior tokens so Rule B (SLEEP, stacked ';', OUTFILE, etc.) catches them!
-             */
-            i += 3;
-            while (i < limit && is_digit((unsigned char)sql[i])) {
-                i++;
+        size_t body  = i + 2;
+        int version_skipped = 0;
+
+        if (lex->dialect == RASP_DIALECT_MYSQL || lex->dialect == RASP_DIALECT_AUTO) {
+            int executable = 0;
+            int mariadb    = 0;
+            if (body < limit && sql[body] == '!') {
+                executable = 1;
+                body += 1;
+            } else if (body + 1 < limit && sql[body] == 'M' && sql[body + 1] == '!') {
+                executable = 1;
+                mariadb    = 1;
+                body += 2;
             }
-            lex->in_inline_comment = 1;
-            out_tok->type  = RASP_TOK_COMMENT_INLINE;
-            out_tok->start = start;
-            out_tok->len   = i - start;
-            lex->pos       = i;
-            return 1;
+            if (executable) {
+                /* A version is exactly 5 or 6 digits; fewer digits are part of the SQL body */
+                unsigned int version = 0;
+                size_t nd = 0;
+                while (nd < 6 && body + nd < limit && is_digit((unsigned char)sql[body + nd])) {
+                    version = version * 10u + (unsigned int)(sql[body + nd] - '0');
+                    nd++;
+                }
+                if (nd >= 5) {
+                    body += nd;
+                } else {
+                    version = 0;
+                }
+                if (mariadb) {
+                    lex->has_mariadb_comment = 1;
+                }
+                if (version > 0 && version >= lex->skip_version_from) {
+                    version_skipped = 1;
+                } else if (!(mariadb && lex->skip_mariadb)) {
+                    /*
+                     * Emit only the opening marker and keep lexing the interior, so Rule B sees
+                     * SLEEP, stacked ';', OUTFILE etc. inside the executable comment.
+                     */
+                    if (version > lex->max_executed_version) {
+                        lex->max_executed_version = version;
+                    }
+                    lex->in_inline_comment = 1;
+                    out_tok->type  = RASP_TOK_COMMENT_INLINE;
+                    out_tok->start = start;
+                    out_tok->len   = body - start;
+                    lex->pos       = body;
+                    return 1;
+                }
+            }
         }
 
-        int nested_allowed = (lex->dialect == RASP_DIALECT_PGSQL);
+        /* PostgreSQL nests freely; MySQL allows one nested comment inside a version-skipped one */
+        int max_depth = (lex->dialect == RASP_DIALECT_PGSQL) ? 0x7fffffff : (version_skipped ? 2 : 1);
         int depth = 1;
         i += 2;
         while (i < limit && depth > 0) {
             if (i + 1 < limit && sql[i] == '/' && sql[i + 1] == '*') {
-                lex->has_nested_block_comment = 1;
-                if (nested_allowed) {
+                lex->pg_ambiguous = 1;
+                if (depth < max_depth) {
                     depth++;
                     i += 2;
                     continue;
@@ -267,8 +301,7 @@ int rasp_lexer_next_bounded(rasp_lexer_t *lex, size_t max_tok_end, rasp_token_t 
             }
             i++;
         }
-        int hit_budget = (depth > 0 && limit < lex->sql_len);
-        out_tok->type  = (depth == 0 || hit_budget) ? RASP_TOK_COMMENT_BLOCK : RASP_TOK_COMMENT_UNCLOSED;
+        out_tok->type  = (depth == 0) ? RASP_TOK_COMMENT_BLOCK : RASP_TOK_COMMENT_UNCLOSED;
         out_tok->start = start;
         out_tok->len   = i - start;
         lex->pos       = i;
@@ -277,25 +310,25 @@ int rasp_lexer_next_bounded(rasp_lexer_t *lex, size_t max_tok_end, rasp_token_t 
 
     /* PostgreSQL escape string literal: E'...' or e'...' (always allows backslash escapes) */
     if ((c == 'E' || c == 'e') && i + 1 < limit && sql[i + 1] == '\'') {
-        scan_quoted_string(lex, limit, i, i + 1, '\'', 1, out_tok);
+        scan_quoted_string(lex, limit, i, i + 1, '\'', 1, RASP_TOK_STRING, out_tok);
         return 1;
     }
 
     /* Quoted string: '...' or "..." */
     if (c == '\'' || c == '"') {
         int allow_bs = (lex->dialect == RASP_DIALECT_MYSQL || lex->dialect == RASP_DIALECT_AUTO);
-        scan_quoted_string(lex, limit, i, i, (char)c, allow_bs, out_tok);
+        /* "..." is a quoted identifier in PostgreSQL / standard SQL: "pg_sleep"(5) is a function call */
+        rasp_tok_type_t closed_type = (c == '"' && !allow_bs) ? RASP_TOK_QUOTED_IDENT : RASP_TOK_STRING;
+        scan_quoted_string(lex, limit, i, i, (char)c, allow_bs, closed_type, out_tok);
         return 1;
     }
 
-    /* PostgreSQL dollar-quoted string: $$...$$ or $tag$...$tag$ */
-    if (c == '$') {
+    /* PostgreSQL dollar-quoted string: $$...$$ or $tag$...$tag$ (in MySQL '$' is an identifier character) */
+    if (c == '$' && (lex->dialect == RASP_DIALECT_PGSQL || lex->dialect == RASP_DIALECT_AUTO)) {
         size_t end_pos = 0;
         int closed = 0;
-        int budget_hit = 0;
-        if (try_pg_dollar_quote(sql, limit, i, &end_pos, &closed, &budget_hit)) {
-            int hit_budget = (budget_hit && limit < lex->sql_len);
-            out_tok->type  = (closed || hit_budget) ? RASP_TOK_STRING : RASP_TOK_UNCLOSED_STRING;
+        if (try_pg_dollar_quote(sql, limit, i, &end_pos, &closed)) {
+            out_tok->type  = closed ? RASP_TOK_STRING : RASP_TOK_UNCLOSED_STRING;
             out_tok->start = i;
             out_tok->len   = end_pos - i;
             lex->pos       = end_pos;
@@ -319,7 +352,7 @@ int rasp_lexer_next_bounded(rasp_lexer_t *lex, size_t max_tok_end, rasp_token_t 
             }
             i++;
         }
-        out_tok->type  = RASP_TOK_BACKTICK;
+        out_tok->type  = RASP_TOK_QUOTED_IDENT;
         out_tok->start = start;
         out_tok->len   = i - start;
         lex->pos       = i;
@@ -353,7 +386,7 @@ int rasp_lexer_next_bounded(rasp_lexer_t *lex, size_t max_tok_end, rasp_token_t 
     }
 
     /* Words / identifiers / keywords */
-    if (is_ident_start(c)) {
+    if (is_ident_start(c) || (c == '$' && lex->dialect == RASP_DIALECT_MYSQL)) {
         size_t start = i;
         i++;
         while (i < limit && is_ident_cont((unsigned char)sql[i])) {
@@ -410,10 +443,6 @@ int rasp_lexer_next_bounded(rasp_lexer_t *lex, size_t max_tok_end, rasp_token_t 
     out_tok->len   = 1;
     lex->pos       = i + 1;
     return 1;
-}
-
-int rasp_lexer_next(rasp_lexer_t *lex, rasp_token_t *out_tok) {
-    return rasp_lexer_next_bounded(lex, lex ? lex->sql_len : 0, out_tok);
 }
 
 void rasp_tokenize_sql_dialect(const char *sql, size_t sql_len, rasp_dialect_t dialect, rasp_token_list_t *out) {

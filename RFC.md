@@ -117,11 +117,11 @@ flowchart TD
 
 | 热路径模块 | 内存分配策略 | 单 Worker 内存上界 |
 | :--- | :--- | :--- |
-| **入参收集（`rasp_input.c`）** | 固定内联 64 KB Bump Arena + 128 项固定数组；请求结束 `RSHUTDOWN` 仅需 `arena_used = 0`（O(1) 重置，**0 次 `malloc`/`free`**） | 68 KB（恒定） |
+| **入参收集（`rasp_input.c`）** | 固定内联 64 KB Arena + 128 项固定数组（常规请求 **0 次分配**）；超出部分转存到 Zend 请求级内存（`emalloc`），不丢弃入参 | 68 KB 恒定；转存部分 ≤16 MB，且受 `memory_limit` 余量约束，请求结束归零 |
 | **SQL 词法切分（`rasp_tokenizer.c`）** | 复用 `RASP_G(tok_scratch[4096])` 固定缓冲（**0 次 `malloc`/`realloc`/`free`**） | 96 KB（恒定） |
-| **JSON 解析（`rasp_json.c`）** | 单次顶层栈缓冲提取叶子字符串（**0 次 `malloc`/`free`**） | 0 堆内存 |
-| **日志格式化（`rasp_logger.c`）** | 12 KB 栈上定长缓冲 `rasp_fbuf_t`（**0 次 `malloc`/`free`**） | 0 堆内存 |
-| **>4KB JSON 请求体读取** | ≤4KB 走栈缓冲；>4KB 使用 Zend `emalloc`/`efree`，即使中途 `zend_bailout` 也由 Zend MM 强制回收 | ≤256 KB（请求结束归零） |
+| **JSON 解析（`rasp_json.c`）** | 在请求体缓冲内原地解码，字符串长度不限（**0 次 `malloc`/`free`**） | 0 堆内存 |
+| **日志格式化（`rasp_logger.c`）** | 32 KB 栈上定长缓冲 `rasp_fbuf_t`（**0 次 `malloc`/`free`**） | 0 堆内存 |
+| **>4KB 请求体读取** | ≤4KB 走栈缓冲；>4KB 使用 Zend `emalloc`/`efree`，即使中途 `zend_bailout` 也由 Zend MM 强制回收 | ≤8 MB（扫描后立即释放） |
 | **可选白名单（`rasp_whitelist.c`）** | 未配置时占 0 字节；配置后硬限 4096 条，仅文件 `mtime` 变更时重载，`GSHUTDOWN` 全量释放 | 有界 |
 
 由此保证：**无论单个 FPM Worker 连续处理 1 万次还是 1 亿次请求，也不论发生多少次 `zend_bailout()` 403 拦截，扩展自身内存占用严格恒定（约 166 KB），从根源上杜绝请求级内存泄漏。**
@@ -137,7 +137,7 @@ flowchart TD
 1. **长度与前缀过滤**：
    - `sql_len < 12` 直接放行；
    - 忽略前导空白后，若以 `SET `、`BEGIN`、`START TRANSACTION`、`COMMIT`、`ROLLBACK`、`SAVEPOINT`、`SHOW `、`DESCRIBE `、`DESC `、`EXPLAIN ` 开头（不区分大小写），直接放行；
-   - `sql_len > max_sql_len`（默认 65536 字节）：仅检测前部 4KB + 末尾 4KB，防止超大批量写入引起 CPU 抖动。
+   - 不按长度截断：任意长度的 SQL 都完整扫描（只检测首尾会留下可被填充数据利用的盲区）。
 2. **白名单命中**：
    - 先匹配 `REQUEST_URI` 前缀与 `sql_prefix`；
    - 规则命中后再取调用栈并匹配 `file:line` 白名单（正常放行的 SQL 绝不调用 `zend_fetch_debug_backtrace()`）。
@@ -146,11 +146,12 @@ flowchart TD
 
 #### 第一步：惰性收集外部输入（每个请求最多收集一次）
 仅当请求首次执行到需要检测的 SQL 时，收集并缓存到 `RASP_G(inputs)`：
-- 来源：`$_GET`、`$_POST`、`$_COOKIE`，以及 `Content-Type` 包含 `application/json` 时的 `SG(request_info).request_body`（限制最大读取 256KB，**读完立即 `php_stream_rewind()`** 确保不破坏后续 `file_get_contents('php://input')`）。
+- 来源：`$_GET`、`$_POST`、`$_COOKIE`，以及 `SG(request_info).request_body`（JSON / 表单 / 原始文本，按内容而非 Content-Type 判断；最多读取 8MB，**读完恢复流位置** 确保不破坏后续 `file_get_contents('php://input')`）。
 - **噪声过滤**：
   - 丢弃长度 `< 3` 的值；
   - 丢弃仅含安全字符 `[a-zA-Z0-9_.\-:@/]` 的纯安全值（无空白、无引号、无分号/括号/注释符）；
-  - 最多保留 `max_input_items`（默认 128）条候选入参。
+  - 不限制条数与单值长度，避免用填充数据把真正的注入参数挤出检测范围；
+  - 请求体超过 8 MB 或内存余量不足、无法完整检查时，每个请求记录一条审计级 `RASP_INPUT_INCOMPLETE` 日志。
 
 #### 第二步：`strstr` 预筛 + 词法边界判定
 1. 遍历候选入参，用 `strstr(sql, param_val)` 检查是否原样出现在 SQL 中（绝大多数 PDO 参数化查询在此 0 命中，微秒级放行）。
@@ -200,9 +201,7 @@ sql_rasp.block_action = abort
 sql_rasp.block_http_code = 403
 sql_rasp.block_response_body = '{"code":403,"msg":"Forbidden: illegal SQL detected"}'
 
-; 性能与防 DoS 保护阈值
-sql_rasp.max_sql_len = 65536
-sql_rasp.max_input_items = 128
+; 白名单热加载检查间隔（秒）
 sql_rasp.whitelist_reload_interval = 30
 
 ; 细粒度规则开关
@@ -210,7 +209,7 @@ sql_rasp.rule_a_enabled = 1
 sql_rasp.rule_b_block_rules = SQLI_STACKED_QUERY,SQLI_DANGEROUS_FUNC,SQLI_FILE_IO
 sql_rasp.rule_b_audit_rules = SQLI_COMMENT_TRUNC,SQLI_SENSITIVE_META,SQLI_UNION_SELECT
 
-; 同源（file:line + rule）限流：每进程每分钟最多写 N 条日志
+; 同源（完整调用栈 + rule）限流：每进程每分钟最多写 N 条日志；被丢弃的条数记入下一条日志的 suppressed 字段
 sql_rasp.log_rate_limit_per_min = 60
 ```
 

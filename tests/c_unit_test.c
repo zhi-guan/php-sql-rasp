@@ -51,11 +51,27 @@ static int test_json_cb(const char *k, size_t klen, const char *v, size_t vlen, 
     return 0;
 }
 
+/* The extractors decode in place: run them on a heap copy (exact size, so ASan sees overruns) */
+static int extract_all_copy(const char *json, size_t len, rasp_json_leaf_cb leaf_cb, rasp_json_leaf_cb key_cb, void *ctx) {
+    char *copy = (char *)malloc(len ? len : 1);
+    ASSERT_TRUE(copy != NULL);
+    memcpy(copy, json, len);
+    int ok = rasp_json_extract_all(copy, len, leaf_cb, key_cb, ctx);
+    free(copy);
+    return ok;
+}
+
+static int count_long_cb(const char *k, size_t klen, const char *v, size_t vlen, void *ctx) {
+    (void)k; (void)klen; (void)v;
+    *(size_t *)ctx = vlen;
+    return 0;
+}
+
 static void test_json_module(void) {
     const char *payload = "{\"user\":{\"name\":\"O\\u0027Reilly\",\"search\":\"' OR 1=1 -- \"},\"tags\":[\"a\",\"b\\nc\"],\"num\":42}";
     json_collect_t col;
     memset(&col, 0, sizeof(col));
-    rasp_json_extract_strings(payload, strlen(payload), test_json_cb, &col);
+    extract_all_copy(payload, strlen(payload), test_json_cb, NULL, &col);
 
     ASSERT_TRUE(col.count == 4);
     ASSERT_STR_EQ(col.keys[0], "name");
@@ -68,7 +84,7 @@ static void test_json_module(void) {
     /* Malformed & deeply nested JSON must never crash */
     const char *bad = "{{{{[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[{\"a\":\"unterminated";
     memset(&col, 0, sizeof(col));
-    rasp_json_extract_strings(bad, strlen(bad), test_json_cb, &col);
+    extract_all_copy(bad, strlen(bad), test_json_cb, NULL, &col);
     ASSERT_TRUE(col.count == 0);
 
     /* Deeply nested valid JSON (200 levels > old 32 limit, matches PHP json_decode 512) */
@@ -83,14 +99,14 @@ static void test_json_module(void) {
     }
     deep_json[dpos] = '\0';
     memset(&col, 0, sizeof(col));
-    rasp_json_extract_strings(deep_json, dpos, test_json_cb, &col);
+    extract_all_copy(deep_json, dpos, test_json_cb, NULL, &col);
     ASSERT_TRUE(col.count == 1);
     ASSERT_STR_EQ(col.vals[0], "' OR 1=1 -- ");
 
     /* Emoji UTF-16 surrogate pair decoding (\uD83D\uDE00 -> 4-byte UTF-8 F0 9F 98 80) */
     const char *emoji_json = "{\"q\":\"\\uD83D\\uDE00' OR 1=1 -- \"}";
     memset(&col, 0, sizeof(col));
-    rasp_json_extract_strings(emoji_json, strlen(emoji_json), test_json_cb, &col);
+    extract_all_copy(emoji_json, strlen(emoji_json), test_json_cb, NULL, &col);
     ASSERT_TRUE(col.count == 1);
     ASSERT_STR_EQ(col.vals[0], "\xF0\x9F\x98\x80' OR 1=1 -- ");
 
@@ -98,9 +114,28 @@ static void test_json_module(void) {
     const char *key_sqli_json = "{\"filter\":{\"id=1 OR 1=1 -- \":\"ok\"}}";
     json_collect_t kcol;
     memset(&kcol, 0, sizeof(kcol));
-    rasp_json_extract_all(key_sqli_json, strlen(key_sqli_json), NULL, test_json_cb, &kcol);
+    extract_all_copy(key_sqli_json, strlen(key_sqli_json), NULL, test_json_cb, &kcol);
     ASSERT_TRUE(kcol.count == 2);
     ASSERT_STR_EQ(kcol.vals[1], "id=1 OR 1=1 -- ");
+
+    /* Strings longer than any internal buffer are reported in full, escapes included */
+    char *long_json = (char *)malloc(20064);
+    ASSERT_TRUE(long_json != NULL);
+    size_t lp = (size_t)snprintf(long_json, 64, "{\"id\":\"1 OR 1=1 \\u002f*");
+    memset(long_json + lp, 'a', 20000);
+    lp += 20000;
+    lp += (size_t)snprintf(long_json + lp, 16, "*\\/\"}");
+    size_t long_seen = 0;
+    ASSERT_TRUE(extract_all_copy(long_json, lp, count_long_cb, NULL, &long_seen) == 1);
+    ASSERT_TRUE(long_seen == strlen("1 OR 1=1 /*") + 20000 + 2);
+    free(long_json);
+
+    /* The return value tells real JSON from form bodies that merely look like it */
+    memset(&kcol, 0, sizeof(kcol));
+    ASSERT_TRUE(extract_all_copy(" {\"a\":[1,-2.5e3,true,null]} ", 28, test_json_cb, NULL, &kcol) == 1);
+    ASSERT_TRUE(extract_all_copy("{&id=1+OR+1%3D1", 15, test_json_cb, NULL, &kcol) == 0);
+    ASSERT_TRUE(extract_all_copy("[&id=1+OR+1%3D1&x=]", 19, test_json_cb, NULL, &kcol) == 0);
+    ASSERT_TRUE(extract_all_copy("{}&id=1", 7, test_json_cb, NULL, &kcol) == 0);
 
     /* JSON escaping (zero-alloc fixed buffer + bounded) */
     char esc_storage[64];
@@ -112,6 +147,11 @@ static void test_json_module(void) {
     rasp_fbuf_init(&b, esc_storage, sizeof(esc_storage));
     rasp_fbuf_append_json_escaped_bounded(&b, "abcdefghij", 10, 4);
     ASSERT_STR_EQ(b.data, "\"abcd\"");
+
+    /* Invalid UTF-8 must not swallow the quote or newline that follows it */
+    rasp_fbuf_init(&b, esc_storage, sizeof(esc_storage));
+    rasp_fbuf_append_json_escaped(&b, "\xC3\"\xE0\n\xE4\xBD\xA0\xF0\x9F", 9);
+    ASSERT_STR_EQ(b.data, "\"\\ufffd\\\"\\ufffd\\n\xE4\xBD\xA0\\ufffd\\ufffd\"");
 }
 
 /* ==================== 2. Tokenizer Tests ==================== */
@@ -182,7 +222,6 @@ static rasp_detect_config_t default_cfg(void) {
     cfg.rule_a_enabled    = 1;
     cfg.rule_b_block_mask = RASP_RULE_B_DEFAULT_BLOCK;
     cfg.rule_b_audit_mask = RASP_RULE_B_DEFAULT_AUDIT;
-    cfg.max_sql_len       = 65536;
     cfg.dialect           = RASP_DIALECT_AUTO;
     return cfg;
 }
@@ -572,6 +611,145 @@ static void test_detector_rule_b(void) {
     free(dense_a);
 }
 
+/* Expected outcome of a statement: "-" = no match, otherwise rule id with block level */
+static void expect(const char *sql, size_t len, const rasp_input_item_t *in, size_t n, rasp_dialect_t d, const char *rule, int block) {
+    rasp_detect_config_t cfg = default_cfg();
+    rasp_detect_result_t res;
+    cfg.dialect = d;
+    rasp_detect_sql(sql, len, in, n, &cfg, g_tok_buf, RASP_TOK_SCRATCH_CAP, &res);
+    if (strcmp(rule, "-") == 0 ? res.matched : (!res.matched || strcmp(res.rule_id, rule) != 0 || res.is_block_level != block)) {
+        fprintf(stderr, "unexpected result for: %.200s\n  got %s block=%d\n", sql, res.matched ? res.rule_id : "-", res.is_block_level);
+    }
+    ASSERT_TRUE(strcmp(rule, "-") == 0 ? !res.matched : (res.matched && strcmp(res.rule_id, rule) == 0 && res.is_block_level == block));
+}
+
+static void test_review_regressions(void) {
+    const rasp_dialect_t MY = RASP_DIALECT_MYSQL, PG = RASP_DIALECT_PGSQL, AU = RASP_DIALECT_AUTO;
+#define EXPECT_B(sql, d, rule, block) expect(sql, strlen(sql), NULL, 0, d, rule, block)
+
+    /* Harmless inputs repeating inside a literal must not use up a match budget */
+    static const char *const vals[] = {
+        "a b", "b a", "a b ", " b a", "b a ", " a b", "a b a", "b a b", "1 OR 1=1"
+    };
+    rasp_input_item_t many[9];
+    for (int i = 0; i < 9; i++) {
+        many[i].source = "GET"; many[i].key = "k"; many[i].val = vals[i]; many[i].val_len = strlen(vals[i]);
+    }
+    const char *s = "UPDATE t SET title='x a b a b a b a b a b a b a b a b a b a b a b y' WHERE id=1 OR 1=1";
+    expect(s, strlen(s), many, 9, MY, "RASP_SQLI_TOKEN_BREAK", 1);
+    expect(s, strlen(s), many, 8, MY, "-", 0);
+
+    /* The payload itself repeated in a literal first */
+    s = "UPDATE t SET a='1 OR 1=1 1 OR 1=1 1 OR 1=1 1 OR 1=1 1 OR 1=1 1 OR 1=1 1 OR 1=1 1 OR 1=1 1 OR 1=1' WHERE id=1 OR 1=1";
+    expect(s, strlen(s), many + 8, 1, MY, "RASP_SQLI_TOKEN_BREAK", 1);
+
+    /* Overlapping occurrences: the harmful one starts inside the harmless one */
+    rasp_input_item_t quote_in[] = {{"GET", "k", "' '", 3}};
+    s = "SELECT ' ' ' FROM t";
+    expect(s, strlen(s), quote_in, 1, MY, "RASP_SQLI_TOKEN_BREAK", 1);
+    rasp_input_item_t ws_in[] = {{"GET", "k", "id ", 3}};
+    s = "SELECT id  , id FROM t";
+    expect(s, strlen(s), ws_in, 1, MY, "-", 0);
+
+    /* More inputs than one batch, payload last */
+    enum { N = 5000 };
+    rasp_input_item_t *flood = (rasp_input_item_t *)calloc(N, sizeof(*flood));
+    char (*fv)[16] = (char (*)[16])calloc(N, 16);
+    ASSERT_TRUE(flood != NULL && fv != NULL);
+    for (int i = 0; i < N; i++) {
+        snprintf(fv[i], 16, "(p%d", i);
+        flood[i].source = "GET"; flood[i].key = "k"; flood[i].val = fv[i]; flood[i].val_len = strlen(fv[i]);
+    }
+    flood[N - 1] = many[8];
+    char *all = (char *)malloc(N * 8 + 128);
+    ASSERT_TRUE(all != NULL);
+    size_t o = (size_t)sprintf(all, "UPDATE t SET a='");
+    for (int i = 0; i < N - 1; i++) {
+        o += (size_t)sprintf(all + o, "%s", fv[i]); /* every flood value occurs, harmlessly */
+    }
+    o += (size_t)sprintf(all + o, "' WHERE id=2");
+    expect(all, o, flood, N, MY, "-", 0);
+    o += (size_t)sprintf(all + o, " AND x=1 OR 1=1");
+    expect(all, o, flood, N, MY, "RASP_SQLI_TOKEN_BREAK", 1);
+    free(all); free(fv); free(flood);
+
+    /* Position in large statements: tail beyond 4 MB, middle beyond 64 KB */
+    size_t pad = 5u * 1024u * 1024u;
+    char *big = (char *)malloc(pad * 2 + 256);
+    ASSERT_TRUE(big != NULL);
+    rasp_input_item_t slp[] = {{"GET", "id", "1 OR SLEEP(5)", 13}};
+    o = (size_t)sprintf(big, "UPDATE t SET a='");
+    memset(big + o, 'a', pad); o += pad;
+    size_t head = o;
+    o += (size_t)sprintf(big + o, "' WHERE id=1");
+    expect(big, o, slp, 1, MY, "-", 0);
+    o += (size_t)sprintf(big + o, " OR SLEEP(5)");
+    expect(big, o, slp, 1, MY, "RASP_SQLI_TOKEN_BREAK", 1);
+    expect(big, o, NULL, 0, MY, "SQLI_DANGEROUS_FUNC", 1);
+    o = head;
+    o += (size_t)sprintf(big + o, "', id=1 OR SLEEP(5), b='");
+    memset(big + o, 'b', pad); o += pad;
+    o += (size_t)sprintf(big + o, "'");
+    expect(big, o, slp, 1, MY, "RASP_SQLI_TOKEN_BREAK", 1);
+    expect(big, o, NULL, 0, MY, "SQLI_DANGEROUS_FUNC", 1);
+
+    /* Patterns straddling every possible token-buffer boundary, padded with comments */
+    for (int k = 0; k < 24; k++) {
+        o = (size_t)sprintf(big, "SELECT 1");
+        for (int i = 0; i < RASP_TOK_SCRATCH_CAP / 2 - 12 + k / 2; i++) {
+            o += (size_t)sprintf(big + o, ",1");
+        }
+        if (k & 1) {
+            o += (size_t)sprintf(big + o, " x");
+        }
+        size_t base = o;
+        o += (size_t)sprintf(big + o, ", sleep");
+        for (int i = 0; i < 40; i++) {
+            o += (size_t)sprintf(big + o, "/**/");
+        }
+        o += (size_t)sprintf(big + o, "(5)");
+        expect(big, o, NULL, 0, MY, "SQLI_DANGEROUS_FUNC", 1);
+        o = base;
+        o += (size_t)sprintf(big + o, " INTO sleep (a, b) VALUES (1,2)");
+        expect(big, o, NULL, 0, MY, "-", 0);
+    }
+    free(big);
+
+    /* Executable comments, whichever of them the server really runs */
+    EXPECT_B("SELECT * FROM u WHERE id = 1 OR /*!99999 ' */ sleep(5) -- '", MY, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT * FROM u WHERE id = 1 /*!99999 ' */ OR /*!50000 sleep(5)*/ -- '", MY, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT * FROM u WHERE id = 1 OR /*M!50000sleep(5)*/", MY, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT * FROM u WHERE id = 1 OR /*M! ' */ sleep(5) -- '", MY, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT * FROM u WHERE id = 1 OR /*!1*/ + /*!sleep(5)*/", MY, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT /*!40001 SQL_NO_CACHE */ * FROM u", MY, "SQLI_COMMENT_TRUNC", 0);
+    EXPECT_B("SELECT '/*!99999' , 'sleep(5)'", MY, "-", 0);
+    EXPECT_B("SELECT 1 /*!90009*/ /*!90008*/ /*!90007*/ /*!90006*/ /*!90005*/ /*!90004*/ /*!90003*/ /*!90002*/ /*!90001 ' */ sleep(5) -- '",
+             MY, "SQLI_COMMENT_TRUNC", 1);
+
+    /* Dialect-specific lexing */
+    EXPECT_B("SELECT * FROM u WHERE id = 1--+sleep(5)", MY, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT * FROM u WHERE id = 1--sleep(5)", PG, "SQLI_COMMENT_TRUNC", 0);
+    EXPECT_B("SELECT 1 $$,sleep(5) $$", MY, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT $$,sleep(5) $$", PG, "-", 0);
+    EXPECT_B("SELECT 1 --\r; DROP TABLE u", PG, "SQLI_STACKED_QUERY", 1);
+    EXPECT_B("SELECT 1 --\r; DROP TABLE u", AU, "SQLI_STACKED_QUERY", 1);
+    EXPECT_B("SELECT \"pg_sleep\"(5)", PG, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT pg_catalog.\"pg_sleep\"(5)", PG, "SQLI_DANGEROUS_FUNC", 1);
+    EXPECT_B("SELECT `sleep`(5)", MY, "SQLI_DANGEROUS_FUNC", 1);
+
+    /* Tables sharing a name with a function */
+    EXPECT_B("INSERT INTO `sleep` (user_id, hours) VALUES (1, 8)", MY, "-", 0);
+    EXPECT_B("INSERT INTO \"public\".\"sleep\" (user_id) VALUES (1)", PG, "-", 0);
+    EXPECT_B("CREATE TABLE IF NOT EXISTS sleep (id INT)", MY, "-", 0);
+
+    /* COPY ... PROGRAM only as a PostgreSQL statement */
+    EXPECT_B("SELECT id, copy FROM program WHERE id = 3", MY, "-", 0);
+    EXPECT_B("SELECT id, copy FROM program WHERE id = 3", PG, "-", 0);
+    EXPECT_B("COPY (SELECT id FROM program) TO STDOUT", PG, "-", 0);
+    EXPECT_B("COPY (SELECT id FROM t) TO /* x */ PROGRAM 'sh'", PG, "SQLI_FILE_IO", 1);
+#undef EXPECT_B
+}
+
 /* ==================== 4. Whitelist & Logger Tests ==================== */
 
 static char g_captured_fallback[32768];
@@ -633,10 +811,17 @@ static void test_whitelist_and_logger(void) {
     /* Rate limiter */
     rasp_ratelimiter_t rl;
     rasp_ratelimiter_init(&rl);
-    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, "a.php:10", "RULE1", 2, 1000) == 1);
-    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, "a.php:10", "RULE1", 2, 1001) == 1);
-    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, "a.php:10", "RULE1", 2, 1002) == 0);
-    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, "a.php:10", "RULE1", 2, 1061) == 1); /* new window */
+    const char *stack_a[] = {"/vendor/Connection.php:10", "/app/A.php:5"};
+    const char *stack_b[] = {"/vendor/Connection.php:10", "/app/B.php:7"};
+    unsigned long dropped = 99;
+    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, stack_a, 2, "RULE1", 2, 1000, &dropped) == 1 && dropped == 0);
+    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, stack_a, 2, "RULE1", 2, 1001, &dropped) == 1);
+    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, stack_a, 2, "RULE1", 2, 1002, &dropped) == 0);
+    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, stack_a, 2, "RULE1", 2, 1003, &dropped) == 0);
+    /* Same framework frame, different endpoint: independent budget */
+    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, stack_b, 2, "RULE1", 2, 1003, &dropped) == 1 && dropped == 0);
+    /* New window reports what was dropped */
+    ASSERT_TRUE(rasp_ratelimiter_allow(&rl, stack_a, 2, "RULE1", 2, 1061, &dropped) == 1 && dropped == 2);
 
     /* Logger: file output */
     const char *log_path = "/tmp/test_sql_rasp_out.log";
@@ -698,7 +883,7 @@ static void test_whitelist_and_logger(void) {
     /* Verify logged line parses back cleanly with our JSON parser */
     json_collect_t jcheck;
     memset(&jcheck, 0, sizeof(jcheck));
-    rasp_json_extract_strings(hbuf, hlen, test_json_cb, &jcheck);
+    extract_all_copy(hbuf, hlen, test_json_cb, NULL, &jcheck);
     int saw_sql = 0;
     for (int i = 0; i < jcheck.count; i++) {
         if (strcmp(jcheck.keys[i], "sql") == 0 &&
@@ -748,6 +933,7 @@ int main(void) {
     test_detector_zero_fp();
     test_detector_rule_a();
     test_detector_rule_b();
+    test_review_regressions();
     test_whitelist_and_logger();
 
     printf("ALL C UNIT TESTS PASSED (%d assertions)\n", g_passed);

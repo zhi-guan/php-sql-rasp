@@ -56,7 +56,7 @@ sql_rasp.rule_a_enabled = 1
 sql_rasp.rule_b_block_rules = SQLI_STACKED_QUERY,SQLI_DANGEROUS_FUNC,SQLI_FILE_IO
 sql_rasp.rule_b_audit_rules = SQLI_COMMENT_TRUNC,SQLI_SENSITIVE_META,SQLI_UNION_SELECT
 
-; 同源告警限流（每进程每分钟最大条数）
+; 同源（完整调用栈 + 规则）告警限流（每进程每分钟最大条数）；丢弃的条数会记入下一条日志的 suppressed 字段
 sql_rasp.log_rate_limit_per_min = 60
 ```
 

@@ -16,7 +16,7 @@ typedef enum {
     RASP_TOK_WORD = 1,          /* SQL keywords, identifiers, function names */
     RASP_TOK_STRING,            /* '...', "...", E'...', $$...$$, $tag$...$tag$ */
     RASP_TOK_UNCLOSED_STRING,   /* Unterminated quote */
-    RASP_TOK_BACKTICK,          /* MySQL `identifier` */
+    RASP_TOK_QUOTED_IDENT,      /* `identifier` (MySQL), "identifier" (PostgreSQL / standard SQL) */
     RASP_TOK_NUMBER,            /* 123, 3.14, 0x1a */
     RASP_TOK_SEMI,              /* ; */
     RASP_TOK_LPAREN,            /* ( */
@@ -43,15 +43,27 @@ typedef struct {
     int           truncated;
 } rasp_token_list_t;
 
+#define RASP_NO_VERSION_SKIP 0xffffffffu
+
 typedef struct {
     const char    *sql;
     size_t         sql_len;
     size_t         pos;
     rasp_dialect_t dialect;
-    int            in_inline_comment;        /* Inside MySQL executable slash-star-bang comment */
-    int            has_backslash_quote;      /* Observed \' or \" inside a string literal */
-    int            has_nested_block_comment; /* Observed nested block comment opener */
-    int            has_backtick;             /* Observed MySQL `identifier` */
+    int            in_inline_comment;    /* Inside an executable comment */
+
+    /*
+     * Which executable comments the server runs depends on its version, which is unknown here.
+     * Set these after rasp_lexer_init() to lex the SQL as a server that ignores some of them.
+     */
+    unsigned int   skip_version_from;    /* Versioned comments >= this are plain comments */
+    int            skip_mariadb;         /* MariaDB-only (slash-star-M-bang) comments are plain comments */
+
+    /* Observations, valid for the part lexed so far */
+    unsigned int   max_executed_version; /* Highest version among comments lexed as executable */
+    int            has_mariadb_comment;
+    int            pg_ambiguous;         /* Contains a construct PostgreSQL lexes differently from MySQL */
+    int            has_backtick;
 } rasp_lexer_t;
 
 void rasp_token_list_attach(rasp_token_list_t *list, rasp_token_t *storage, size_t cap);
@@ -63,13 +75,6 @@ void rasp_lexer_init(rasp_lexer_t *lex, const char *sql, size_t sql_len, rasp_di
  * Returns 1 if a token was produced, 0 at EOF.
  */
 int rasp_lexer_next(rasp_lexer_t *lex, rasp_token_t *out_tok);
-
-/*
- * Lex next token with a maximum scan bound for a single string/comment (used on multi-MB SQL).
- * If a string hits max_tok_end before closing, it is emitted as RASP_TOK_STRING (not UNCLOSED)
- * so huge legitimate writes never false-positive.
- */
-int rasp_lexer_next_bounded(rasp_lexer_t *lex, size_t max_tok_end, rasp_token_t *out_tok);
 
 /*
  * Tokenize SQL string (MySQL & PostgreSQL dialects) into caller-provided fixed buffer.

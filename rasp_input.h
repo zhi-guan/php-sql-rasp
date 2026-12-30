@@ -6,42 +6,40 @@
 #include "rasp_detector.h"
 
 #define RASP_INPUT_MAX_ITEMS      128
-#define RASP_INPUT_ARENA_SIZE     65536 /* 64 KB fixed bump arena per worker: ZERO per-request malloc/free */
-#define RASP_MAX_SINGLE_INPUT_LEN 4096
+#define RASP_INPUT_ARENA_SIZE     65536
 
-typedef struct {
-    rasp_input_item_t items[RASP_INPUT_MAX_ITEMS];
-    uint8_t           priorities[RASP_INPUT_MAX_ITEMS];
-    size_t            count;
-    char              arena[RASP_INPUT_ARENA_SIZE];
-    size_t            arena_used;
-    int               collected;
-    int               body_collected; /* Set once SG(request_info).request_body has been scanned */
-    int               truncated;      /* Set when input count or arena capacity was exceeded */
-    unsigned int      last_superglobal_sig;
-
-    /* Fixed storage for a match found during overflow streaming scan */
-    rasp_input_item_t overflow_item;
-    char              overflow_key_buf[129];
-    char              overflow_val_buf[513];
-} rasp_input_store_t;
-
-void rasp_input_store_init(rasp_input_store_t *store);
-void rasp_input_store_reset(rasp_input_store_t *store);
-
-/* Lazily collect suspicious inputs from $_GET, $_POST, $_COOKIE, and php://input (JSON / form / raw) */
-void rasp_input_collect_once(rasp_input_store_t *store, size_t max_items);
+struct rasp_spill_chunk;
 
 /*
- * Overflow fallback: when store->truncated is set (e.g. attacker flooded >128 dummy params),
- * stream-scan remaining live inputs directly against sql with ZERO arena growth.
- * Returns pointer to store->overflow_item on Rule A match, or NULL if none matched.
+ * Suspicious inputs of the current request. Typical requests fit in the fixed per-worker buffers
+ * (no allocation at all). Larger ones spill into Zend request memory instead of being dropped,
+ * so padding a request cannot push a payload out of view.
  */
-const rasp_input_item_t *rasp_input_scan_overflow(
-    rasp_input_store_t *store,
-    const char *sql,
-    size_t sql_len,
-    const rasp_detect_config_t *cfg
-);
+typedef struct {
+    rasp_input_item_t       *items; /* fixed_items, or a spilled copy once it outgrows them */
+    size_t                   count;
+    size_t                   cap;
+    rasp_input_item_t        fixed_items[RASP_INPUT_MAX_ITEMS];
+    char                     arena[RASP_INPUT_ARENA_SIZE];
+    size_t                   arena_used;
+    struct rasp_spill_chunk *spill;
+    size_t                   spill_total;
+    int                      collected;
+    int                      incomplete;      /* Some input could not be inspected (size / memory_limit) */
+    int64_t                  body_seen;       /* SG(read_post_bytes) at the last body scan */
+    unsigned long long       superglobal_sig;
+} rasp_input_store_t;
+
+/* Set to empty WITHOUT freeing: for startup, when any spill memory is already gone */
+void rasp_input_store_init(rasp_input_store_t *store);
+
+/* Free spill memory and set to empty. Must run while the Zend request heap is alive. */
+void rasp_input_store_reset(rasp_input_store_t *store);
+
+/*
+ * Bring the store up to date with $_GET, $_POST, $_COOKIE and php://input (JSON / form / raw).
+ * Cheap when nothing changed since the previous call.
+ */
+void rasp_input_collect(rasp_input_store_t *store);
 
 #endif /* RASP_INPUT_H */

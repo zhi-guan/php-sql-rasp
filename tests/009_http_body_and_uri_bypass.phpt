@@ -19,8 +19,8 @@ $pdo = new PDO('sqlite::memory:');
 $pdo->exec('CREATE TABLE users (id INT, name TEXT)');
 $pdo->exec("INSERT INTO users VALUES (1, 'alice')");
 
-$raw = file_get_contents('php://input');
 $uri = $_SERVER['REQUEST_URI'] ?? '/';
+$raw = strpos($uri, '/late') === 0 ? '' : file_get_contents('php://input');
 
 if (strpos($uri, '/json') === 0) {
     $data = json_decode($raw, true);
@@ -39,6 +39,28 @@ if (strpos($uri, '/form') === 0) {
     $val = $data['name'] ?? '';
     $pdo->prepare("SELECT * FROM users WHERE name = '" . $val . "'");
     echo "OK:" . $val;
+    exit;
+}
+
+if (strpos($uri, '/late') === 0) {
+    // The body has not been read when the first query runs; it then arrives in two pieces
+    $in = fopen('php://input', 'r');
+    $first = fread($in, 10);
+    $pdo->query("SELECT count(*) FROM users");
+    parse_str($first . stream_get_contents($in), $data);
+    $pdo->prepare("SELECT * FROM users WHERE id = " . $data['id']);
+    echo "OK";
+    exit;
+}
+
+if (strpos($uri, '/pick') === 0) {
+    // Uses one field of a (possibly padded) JSON or form body
+    $data = json_decode($raw, true);
+    if (!is_array($data)) {
+        parse_str($raw, $data);
+    }
+    $pdo->prepare("SELECT * FROM users WHERE id = " . $data['id']);
+    echo "OK";
     exit;
 }
 
@@ -131,6 +153,33 @@ echo "wl_traversal=$c8\n";
 [$c9, $b9] = send_http($port, 'GET', '/internal/export/%2e%2e/api/user', null, '');
 echo "wl_enc_traversal=$c9\n";
 
+// 10. Padding must not push the payload out of view
+$inj = '1 OR 1=1';
+$cases = [
+    'pad_body'   => ['POST', '/pick', 'application/json', json_encode(['pad' => str_repeat('a', 400000), 'id' => $inj])],
+    'pad_items'  => ['POST', '/pick', 'application/json', json_encode(['pad' => array_map(function ($i) { return "(p$i"; }, range(1, 6000)), 'id' => $inj])],
+    'pad_value'  => ['PUT', '/pick', 'application/x-www-form-urlencoded', 'id=' . urlencode("$inj /*" . str_repeat('a', 90000) . '*/')],
+    'brace_form' => ['PUT', '/pick', 'application/x-www-form-urlencoded', '{&id=' . urlencode($inj)],
+    'brack_form' => ['PUT', '/pick', 'application/x-www-form-urlencoded', '[&id=' . urlencode($inj) . '&x=]'],
+    'late_body'  => ['PUT', '/late', 'application/x-www-form-urlencoded', 'pad=' . str_repeat('a', 20000) . '&id=' . urlencode($inj)],
+    'big_ok'     => ['POST', '/pick', 'application/json', json_encode(['pad' => str_repeat("it's; fine -- ", 30000), 'id' => '1'])],
+];
+foreach ($cases as $name => $c) {
+    [$code] = send_http($port, $c[0], $c[1], $c[2], $c[3]);
+    echo "$name=$code\n";
+}
+
+// 11. Every log line is valid JSON on its own, whatever bytes the request contained
+send_http($port, 'POST', '/pick', 'application/x-www-form-urlencoded', "id=1+OR+1%3D1+%C3%22,%22action%22:%22x%E0%0A{%22forged%22:1}%0A");
+$bad = 0;
+$forged = 0;
+foreach (file($logFile, FILE_IGNORE_NEW_LINES) as $line) {
+    $e = json_decode($line, true);
+    if (!is_array($e) || !isset($e['rule'], $e['sql'])) $bad++;
+    if (isset($e['forged']) || ($e['action'] ?? '') === 'x') $forged++;
+}
+echo "log_bad=$bad log_forged=$forged\n";
+
 if ($pid > 0) {
     exec("kill " . (int)$pid . " 2>/dev/null");
 }
@@ -149,3 +198,11 @@ patch_form=403
 wl_ok=200
 wl_traversal=403
 wl_enc_traversal=403
+pad_body=403
+pad_items=403
+pad_value=403
+brace_form=403
+brack_form=403
+late_body=403
+big_ok=200
+log_bad=0 log_forged=0

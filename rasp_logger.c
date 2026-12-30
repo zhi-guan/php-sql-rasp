@@ -37,34 +37,45 @@ void rasp_ratelimiter_init(rasp_ratelimiter_t *rl) {
     memset(rl, 0, sizeof(*rl));
 }
 
-static unsigned long djb2_hash2(const char *a, const char *b) {
-    unsigned long h = 5381;
-    if (a) {
-        while (*a) {
-            h = ((h << 5) + h) + (unsigned char)(*a++);
+static unsigned long hash_str(unsigned long h, const char *s) {
+    if (s) {
+        while (*s) {
+            h = ((h << 5) + h) + (unsigned char)(*s++);
         }
     }
-    h = ((h << 5) + h) + (unsigned char)'|';
-    if (b) {
-        while (*b) {
-            h = ((h << 5) + h) + (unsigned char)(*b++);
-        }
-    }
-    return h ? h : 1;
+    return ((h << 5) + h) + (unsigned char)'|';
 }
 
-int rasp_ratelimiter_allow(rasp_ratelimiter_t *rl, const char *key1, const char *key2, long limit_per_min, time_t now) {
+int rasp_ratelimiter_allow(
+    rasp_ratelimiter_t *rl,
+    const char *const *frames,
+    size_t frame_count,
+    const char *rule_id,
+    long limit_per_min,
+    time_t now,
+    unsigned long *suppressed
+) {
+    *suppressed = 0;
     if (!rl || limit_per_min <= 0) {
         return 1;
     }
-    unsigned long h = djb2_hash2(key1, key2);
-    size_t idx = h % RASP_RL_BUCKETS;
-    rasp_rl_slot_t *slot = &rl->slots[idx];
+    unsigned long h = hash_str(5381, rule_id);
+    for (size_t i = 0; i < frame_count; i++) {
+        h = hash_str(h, frames[i]);
+    }
+    if (h == 0) {
+        h = 1;
+    }
+    rasp_rl_slot_t *slot = &rl->slots[h % RASP_RL_BUCKETS];
 
     if (slot->hash != h || (now - slot->window_start) >= 60) {
+        if (slot->hash == h) {
+            *suppressed = slot->suppressed;
+        }
         slot->hash         = h;
         slot->window_start = now;
         slot->count        = 1;
+        slot->suppressed   = 0;
         return 1;
     }
 
@@ -72,6 +83,7 @@ int rasp_ratelimiter_allow(rasp_ratelimiter_t *rl, const char *key1, const char 
         slot->count++;
         return 1;
     }
+    slot->suppressed++;
     return 0;
 }
 
@@ -200,7 +212,13 @@ void rasp_log_emit(const char *log_path, const rasp_log_event_t *ev) {
             rasp_fbuf_append_cstr(&buf, "null");
         }
     }
-    rasp_fbuf_append_cstr(&buf, "]}\n");
+    rasp_fbuf_append_char(&buf, ']');
+    if (ev->suppressed > 0) {
+        char num[48];
+        snprintf(num, sizeof(num), ",\"suppressed\":%lu", ev->suppressed);
+        rasp_fbuf_append_cstr(&buf, num);
+    }
+    rasp_fbuf_append_cstr(&buf, "}\n");
 
     if (buf.len == 0) {
         return;

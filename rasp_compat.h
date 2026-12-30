@@ -56,6 +56,48 @@ static inline void rasp_php_log_message(const char *msg) {
 #endif
 }
 
+/* Whether size more bytes fit under memory_limit, leaving 1/8 of it to the application */
+static inline int rasp_has_memory_headroom(size_t size) {
+    zend_long limit = PG(memory_limit);
+    if (limit <= 0) {
+        return 1;
+    }
+    size_t usable = (size_t)limit - (size_t)limit / 8;
+    size_t used   = zend_memory_usage(1);
+    return used < usable && size < usable - used;
+}
+
+/*
+ * PDO driver name of a PDO object ("mysql", "pgsql", ...), written to out_name.
+ * Calls PDO::getAttribute() itself, never an override in a userland subclass.
+ */
+static inline int rasp_pdo_driver_name(zval *pdo, zval *out_name) {
+    zend_class_entry *ce = zend_hash_str_find_ptr(CG(class_table), "pdo", sizeof("pdo") - 1);
+    zend_function *fn = ce ? zend_hash_str_find_ptr(&ce->function_table, "getattribute", sizeof("getattribute") - 1) : NULL;
+    if (!fn) {
+        return FAILURE;
+    }
+
+    zval arg;
+    ZVAL_LONG(&arg, 16); /* PDO::ATTR_DRIVER_NAME */
+    ZVAL_UNDEF(out_name);
+
+    zend_fcall_info fci;
+    zend_fcall_info_cache fcc;
+    memset(&fci, 0, sizeof(fci));
+    memset(&fcc, 0, sizeof(fcc));
+    fci.size             = sizeof(fci);
+    ZVAL_UNDEF(&fci.function_name);
+    fci.object           = Z_OBJ_P(pdo);
+    fci.retval           = out_name;
+    fci.param_count      = 1;
+    fci.params           = &arg;
+    fcc.function_handler = fn;
+    fcc.called_scope     = Z_OBJCE_P(pdo);
+    fcc.object           = Z_OBJ_P(pdo);
+    return zend_call_function(&fci, &fcc);
+}
+
 /* Cast an object with __toString() to IS_STRING across PHP 7.3 ~ 8.5 */
 static inline int rasp_cast_object_to_string(zval *obj_zv, zval *out_str) {
     if (!obj_zv || Z_TYPE_P(obj_zv) != IS_OBJECT || !Z_OBJ_HANDLER_P(obj_zv, cast_object)) {

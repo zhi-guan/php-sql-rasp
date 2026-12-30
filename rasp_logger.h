@@ -11,6 +11,7 @@ typedef struct {
     unsigned long hash;
     time_t        window_start;
     unsigned int  count;
+    unsigned long suppressed; /* Events dropped in the current window */
 } rasp_rl_slot_t;
 
 typedef struct {
@@ -31,6 +32,7 @@ typedef struct {
     size_t                   sql_len;
     const char *const       *stack_frames;
     size_t                   stack_count;
+    unsigned long            suppressed;  /* Same-origin events dropped before this one */
 } rasp_log_event_t;
 
 /*
@@ -43,8 +45,21 @@ void rasp_log_set_fallback(rasp_log_fallback_fn fn);
 
 void rasp_ratelimiter_init(rasp_ratelimiter_t *rl);
 
-/* Returns 1 if allowed to log, 0 if rate-limited. limit <= 0 disables rate limiting. */
-int rasp_ratelimiter_allow(rasp_ratelimiter_t *rl, const char *key1, const char *key2, long limit_per_min, time_t now);
+/*
+ * Rate limit per origin, i.e. per rule and whole call stack: in ORM projects the innermost frame is
+ * always the same framework file, so it cannot tell endpoints apart.
+ * Returns 1 if the event may be logged, and sets *suppressed to the number of events of the same
+ * origin dropped in the previous window. limit <= 0 disables rate limiting.
+ */
+int rasp_ratelimiter_allow(
+    rasp_ratelimiter_t *rl,
+    const char *const *frames,
+    size_t frame_count,
+    const char *rule_id,
+    long limit_per_min,
+    time_t now,
+    unsigned long *suppressed
+);
 
 /*
  * Write structured JSON line to log_path.
